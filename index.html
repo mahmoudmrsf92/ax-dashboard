@@ -87,6 +87,7 @@ tbody tr:hover td{background:var(--soft)}
     <button type="button" role="tab" data-t="monthly">مقارنة بالشهور</button>
     <button type="button" role="tab" data-t="suppliers">كشوف الموردين</button>
     <button type="button" role="tab" data-t="salesYears">مبيعات السنين</button>
+    <button type="button" role="tab" data-t="customers">العملاء</button>
   </nav>
   <div class="tools" id="tools"></div>
   <div id="view" style="display:grid;gap:14px;grid-template-columns:minmax(0,1fr)"></div>
@@ -137,6 +138,7 @@ let tab = "home";
 let query = "";
 let salesYearsVendor = "";   // "" = all vendors in مبيعات السنين
 let salesYearsDim = "families"; // families | materials in مبيعات السنين
+let customersSort = "name"; // name | account in تبويب العملاء
 let shownTable = null;
 
 const $ = s => document.querySelector(s);
@@ -589,6 +591,55 @@ function viewSalesYears() {
   view.append(el("h2", {}, "التقسيم السلعي — حسب " + (dimKey === "families" ? "عائلة الصنف" : "الخامة")));
   view.append(ledger("القسم", null, cBody, foot, cols));
 }
+/* ---------- العملاء (كل العملاء من AX — CustomersV3، من غير فلتر تاريخ) ----------
+   الصفوف: [رقم العميل، الاسم، المجموعة، شروط الدفع، العملة، الحالة، العنوان/التليفون].
+   الحالة = PartyType (Organization/Person) لأن CustomersV3 مفيهوش حقل Status/Blocked،
+   والعنوان/التليفون = AddressDescription أو المدينة/المحافظة/الدولة، لأن مفيش حقل
+   تليفون صريح على CustomersV3. الترتيب الافتراضي بالاسم. */
+function viewCustomers() {
+  const view = $("view"); view.innerHTML = "";
+  if (!DATA) { view.append(el("div", {className: "empty"}, "لم تصل بيانات AX بعد — شغّل التحديث التلقائي مرة واحدة من GitHub Actions")); return; }
+  const all = (DATA.customersRows || []).map(r => ({a: r[0], n: r[1], g: r[2], t: r[3], c: r[4], s: r[5], contact: r[6] || "—"}));
+  const q = query.trim().toLowerCase();
+  let rows = all.filter(r => !q || (String(r.a) + " " + String(r.n)).toLowerCase().includes(q));
+  rows = rows.slice().sort((x, y) => customersSort === "account"
+    ? String(x.a).localeCompare(String(y.a), "en")
+    : String(x.n).localeCompare(String(y.n), "ar"));
+  const groups = new Set(all.map(r => r.g).filter(g => g && g !== "—")).size;
+  const currencies = new Set(all.map(r => r.c).filter(c => c && c !== "—")).size;
+  const cards = [
+    ["عدد العملاء", rows.length, q ? "من إجمالي " + all.length : "كل العملاء من AX"],
+    ["مجموعات العملاء", groups, ""],
+    ["العملات", currencies, ""],
+  ];
+  const grid = el("div", {className: "cards"});
+  for (const [tt, v, small] of cards) {
+    const card = el("div", {className: "card"});
+    card.append(el("h2", {}, tt, small ? el("small", {}, small) : null));
+    card.append(el("dl", {}, el("dt", {}, "القيمة"), el("dd", {}, typeof v === "string" ? v : fmt(v))));
+    grid.append(card);
+  }
+  view.append(grid);
+  view.append(el("p", {className: "note"},
+    "المصدر: AX OData · CustomersV3 (كل العملاء، بيانات أساسية من غير فلتر تاريخ — رقم العميل CustomerAccount، والاسم OrganizationName)."
+    + (DATA.customersOnly ? " التشغيلة دي عملاء بس — باقي التبويبات متوقفة مؤقتاً (Sales/Purchases/Inventory/VendTrans) وهترجع لما يتفك الإيقاف." : "")));
+  const table = el("table");
+  table.append(el("thead", {}, el("tr", {},
+    el("th", {}, "رقم العميل"), el("th", {}, "اسم العميل"), el("th", {}, "مجموعة العميل"),
+    el("th", {}, "شروط الدفع"), el("th", {}, "العملة"), el("th", {}, "الحالة"),
+    el("th", {}, "العنوان / التليفون"))));
+  const tbody = el("tbody");
+  for (const r of rows) {
+    tbody.append(el("tr", {},
+      el("td", {}, String(r.a)), el("td", {}, String(r.n)), el("td", {}, String(r.g)),
+      el("td", {}, String(r.t)), el("td", {}, String(r.c)), el("td", {}, String(r.s)),
+      el("td", {}, String(r.contact))));
+  }
+  table.append(tbody);
+  table.append(el("tfoot", {}, el("tr", {}, el("td", {}, "الإجمالي — " + rows.length + " عميل"), el("td", {}, ""), el("td", {}, ""), el("td", {}, ""), el("td", {}, ""), el("td", {}, ""), el("td", {}, ""))));
+  shownTable = {firstTitle: "العملاء", rows: rows.map(r => [r.a + " — " + r.n, []]), foot: null};
+  view.append(el("div", {className: "tbl"}, table));
+}
 function viewMonthly() {
   const view = $("#view"); view.innerHTML = "";
   if (!DATA) { view.append(el("div", {className: "empty"}, "لم تصل بيانات AX بعد — شغّل التحديث التلقائي مرة واحدة من GitHub Actions")); return; }
@@ -630,6 +681,13 @@ function render() {
     dsel.addEventListener("change", () => { salesYearsDim = dsel.value; render(); });
     tools.append(el("label", {}, "التقسيم ", dsel));
   }
+  if (tab === "customers") {
+    const ssel = el("select", {});
+    ssel.append(el("option", {value: "name", selected: customersSort === "name"}, "الترتيب: بالاسم"));
+    ssel.append(el("option", {value: "account", selected: customersSort === "account"}, "الترتيب: برقم العميل"));
+    ssel.addEventListener("change", () => { customersSort = ssel.value; render(); });
+    tools.append(el("label", {}, "الترتيب ", ssel));
+  }
   const exp = el("button", {type: "button", className: "xbtn", onclick: exportXlsx}, "تصدير إكسيل");
   tools.append(exp);
   if (tab === "home") viewHome();
@@ -638,6 +696,7 @@ function render() {
   else if (tab === "inventory") viewInventory();
   else if (tab === "suppliers") viewSuppliers();
   else if (tab === "salesYears") viewSalesYears();
+  else if (tab === "customers") viewCustomers();
   else viewMonthly();
   $("#foot").textContent = DATA
     ? "المصدر: AX OData · آخر تحديث للملف: " + (DATA.generatedAt || "—") + " · آخر تحديث فعلي: " + (STATUS ? (STATUS.checkedAtCairo || STATUS.checkedAt || "—") : "—")

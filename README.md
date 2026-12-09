@@ -2,9 +2,16 @@
 
 داشبورد مستقل على GitHub Pages يعرض بيانات AX مباشرة من Microsoft Dynamics 365 Finance & Operations (OData)، من غير إكسيل ومن غير Google Drive.
 
-- التبويبات: الرئيسية، المبيعات والربحية، المشتريات، المخزون، مقارنة بالشهور، كشوف الموردين، مبيعات السنين.
+- التبويبات: الرئيسية، المبيعات والربحية، المشتريات، المخزون، مقارنة بالشهور، كشوف الموردين، مبيعات السنين، العملاء.
+- العملاء: كل العملاء من AX (CustomersV3) — رقم العميل، الاسم، المجموعة، شروط الدفع، العملة، الحالة، العنوان/التليفون — مع بحث بالاسم/الرقم، وترتيب بالاسم أو برقم العميل، وعدد العملاء، وتصدير إكسيل. من غير فلتر تاريخ (بيانات أساسية).
 - كشوف الموردين: كشف لكل مورد — إجمالي الفواتير (صافي بعد المرتجعات والخصومات)، إجمالي المدفوعات (صافي بعد الشيكات المرتجعة)، الرصيد الحالي، الحالة (دائن/مدين/متوازن) — مع بحث بالمورد، وفواتير مقابل مدفوعات آخر 6 أشهر، وتوزيع الموردين حسب الحالة.
 - مبيعات السنين: نفس داشبورد «مبيعات وربحية السنين» — كروت السنين، مبيعات الموردين بالسنين، مقارنة المورد بالشهور، التقسيم السلعي حسب عائلة الصنف أو الخامة.
+
+## العملاء — التشغيلة دي عملاء بس (وقف الباقي)
+
+بأمر محمود «وقف الباقي»: المحدّث في التشغيلة دي بيجيب **داتا العملاء بس** (`CUSTOMERS_ONLY = true` في أول `scripts/update-from-ax.mjs`). المبيعات والمشتريات والمخزون وVendTrans وكشوف الموردين **متوقفة مؤقتاً مش ملغية** — الكود بتاعها موجود زي ما هو وبيتخطى بس في التشغيلة دي، وباقي التبويبات بتفضل في الصفحة من غير داتا جديدة لحد ما نرجّعها (نغيّر `CUSTOMERS_ONLY` لـ `false` ونشغّل تاني). الـ payload فيه `customersOnly: true` و`pausedEntities: ["sales", "purchases", "inventory", "suppliers", "salesYears", "monthly"]` عشان الصفحة توضّح ده.
+
+**حقول العملاء (متأكدة من Microsoft Learn — Customers V3 entity، المجموعة `CustomersV3`):** `CustomerAccount` (المفتاح)، `OrganizationName` (اسم المنظمة — في Customer definitions اسمه `NAME`)، `CustomerGroupId`، `SaleCurrencyCode` (مكتوبة Sale- مش Sales-)، `PaymentTerms`، `PaymentMethod`، `PartyType`، `PersonFirstName`/`PersonLastName`، `AddressCity`، `AddressCountryRegionId`، `AddressDescription`. من غير `DataAreaId` في الـ `$select` (بتعمل 400 — حقل نظام مش قابل للاختيار). **مفيش حقل Status/Blocked ولا تليفون صريح على CustomersV3** — الحالة بتعرض `PartyType` (Organization/Person)، والعنوان/التليفون بيعرض `AddressDescription` أو المدينة/المحافظة/الدولة. المحدّث بيجرّب المجموعات بالترتيب `CustomersV3` ثم `Customers` ثم `CustomersV2`، و`$select` الكامل ثم `CustomerAccount,OrganizationName` ثم من غير `$select` — ولو العملاء فشلوا خالص التشغيلة بتفشل بصوت عالي بدل ما تنشر سناب فاضية.
 
 ## ما قبل 2026 وما بعده (HIST + AX)
 
@@ -46,7 +53,7 @@
 
 ## التحديث التلقائي
 
-مهمة GitHub Actions «Update AX snapshot» بتشتغل كل 10 دقائق (جدول `3,13,23,33,43,53`)، وعمليًا تشغيل GitHub المجدول بيكون كل ساعة تقريبًا. السكربت `scripts/update-from-ax.mjs` (Node بدون أي مكتبات خارجية) بيجيب توكن من Microsoft ببيانات التطبيق، ويقرا كيانات OData: `SalesOrderLines` و`PurchaseOrderLines` و`VendorsV2` و`ProductsV2` و`InventoryOnHandAggregatedByWarehouse`، **وكشف حساب الموردين كاملًا من VendTrans** (بيجرّب `VendTransBiEntity` ثم `CustVendTrans` ثم `VendTransCDREntity` ثم `VendorPaymentJournalLineSettledInvoiceEntity` / `VendPaymentBIVendTransOpen` ثم `VendorInvoiceTransactions` / `VendInvoiceJour`)، ويجمّعها وينشر `snap.json` المشفرة و`updater-status.json`. الصفحة المفتوحة بتفحص `snap.json` كل دقيقة وتتحدث لوحدها من غير ما تحتاج تحديث يدوي.
+مهمة GitHub Actions «Update AX snapshot» بتشتغل كل 10 دقائق (جدول `3,13,23,33,43,53`)، وعمليًا تشغيل GitHub المجدول بيكون كل ساعة تقريبًا. السكربت `scripts/update-from-ax.mjs` (Node بدون أي مكتبات خارجية) بيجيب توكن من Microsoft ببيانات التطبيق، ويقرا كيانات OData: **العملاء من `CustomersV3` (التشغيلة دي عملاء بس)**، وباقي الكيانات متوقفة مؤقتاً: `SalesOrderLines` و`PurchaseOrderLines` و`VendorsV2` و`ProductsV2` و`InventoryOnHandAggregatedByWarehouse`، **وكشف حساب الموردين كاملًا من VendTrans** (بيجرّب `VendTransBiEntity` ثم `CustVendTrans` ثم `VendTransCDREntity` ثم `VendorPaymentJournalLineSettledInvoiceEntity` / `VendPaymentBIVendTransOpen` ثم `VendorInvoiceTransactions` / `VendInvoiceJour`)، ويجمّعها وينشر `snap.json` المشفرة و`updater-status.json`. الصفحة المفتوحة بتفحص `snap.json` كل دقيقة وتتحدث لوحدها من غير ما تحتاج تحديث يدوي.
 
 ## GitHub Secrets المطلوبة
 
