@@ -600,6 +600,43 @@ async function main() {
   console.log(`Customers aggregated: ${customersCount} customersRows (CustomersV3, no date filter — master data)`);
   if (CUSTOMERS_ONLY) console.log(`CUSTOMERS-ONLY RUN: ${PAUSED_ENTITIES.join(", ")} paused (code kept) — other tabs will show no new data until CUSTOMERS_ONLY=false.`);
 
+  // --- COMPANIES (legal entities) — "انت شايف كام شركه في الapi ده" ---
+  // Companies are global, not per-company, so NO date filter; cross-company
+  // is passed by fetchEntityResilient like every other entity.
+  // Verified: CompaniesV2 is the standard "Legal entities" data entity
+  // (CompanyInfo table underneath; a company ID is the 4-char DataArea, e.g.
+  // USMF). CompanyInfoCDREntity is a verified read-only entity for the same
+  // table: OData collection CompanyInfoCDREntities, key field DataArea
+  // ("Company ID of the legal entity", SelectableDataArea) and Name (full
+  // party name, mandatory, DirPartyName).
+  // NOTE the distinction that bit us before: DataAreaId (with "Id") 400s as
+  // a $select property on other entities — DataArea (without "Id") is the
+  // documented field name here, and the resilient fetcher falls through to
+  // "Name" then no $select if it 400s on CompaniesV2 anyway, so a wrong
+  // field name can never fail this fetch. Company names/codes are business
+  // data, not secrets — logging them is fine.
+  const companiesRes = await fetchEntityResilient(token, "Companies",
+    ["CompaniesV2", "Companies", "CompanyInfoCDREntities", "LegalEntities"],
+    ["DataArea,Name", "Name", null]);
+  if (!companiesRes.ok) failedEntities.push("Companies");
+  const companiesSource = companiesRes.ok ? companiesRes.collection : null;
+  const _coSeen = new Map();
+  const companies = companiesRes.rows
+    .map((r) => {
+      const code = pick(r, "DataArea", "CompanyCode", "CompanyId", "LegalEntityId", "Id", "Code", "Name") || "";
+      const name = pick(r, "Name", "LegalEntityName", "CompanyName", "DBA", "NameAlias") || code;
+      if (!code) return null;
+      if (_coSeen.has(code)) return null;
+      _coSeen.set(code, true);
+      return [code, name];
+    })
+    .filter(Boolean)
+    .sort((a, b) => String(a[0]).localeCompare(String(b[0]), "en"));
+  const companiesCount = companies.length;
+  console.log(`Companies: ${companiesCount} rows via ${companiesSource || "(none — failed)"}`);
+  for (const [code, name] of companies) console.log(`Company: ${code} — ${name}`);
+  if (!companiesSource) console.log("Companies unavailable: no Companies entity returned usable rows — customers still publish; per-company split needs DataAreaId, which is not selectable in CustomersV3.");
+
   // --- مديونية العملاء (customer outstanding balance) — from CustTrans ---
   // Balance per customer = total invoices − total receipts, from CustTrans
   // (NOT from sales orders — only posted transactions count). Sign is decided
@@ -1073,7 +1110,7 @@ async function main() {
   // back to purchase lines with payments null) — record it, don't throw.
   if (!CUSTOMERS_ONLY && !paymentsSource) failedEntities.push("VendTrans");
   const partial = failedEntities.length > 0;
-  const totalRows = customersRows.length + salesRows.length + purchaseRows.length + inventoryRows.length + vendTransRows.length + custTransRows.length;
+  const totalRows = customersRows.length + companies.length + salesRows.length + purchaseRows.length + inventoryRows.length + vendTransRows.length + custTransRows.length;
   if (totalRows === 0) {
     // NOTHING returned usable data from any entity — publishing an empty
     // snapshot would wipe the dashboard, so fail loudly instead. The log
@@ -1103,6 +1140,9 @@ async function main() {
     vendTransSigns,
     customersRows,
     customersCount: customersRows.length,
+    companies,
+    companiesCount,
+    companiesSource,
     customersOnly: CUSTOMERS_ONLY,
     pausedEntities: CUSTOMERS_ONLY ? PAUSED_ENTITIES : [],
     custTransRows,
@@ -1111,7 +1151,7 @@ async function main() {
     totalDebt,
     debtorsCount,
   };
-  console.log(`Aggregated: customersRows=${customersRows.length} salesRows=${salesRows.length} purchaseRows=${purchaseRows.length} inventoryRows=${inventoryRows.length} vendors=${vendorList.length}`);
+  console.log(`Aggregated: customersRows=${customersRows.length} salesRows=${salesRows.length} purchaseRows=${purchaseRows.length} inventoryRows=${inventoryRows.length} vendors=${vendorList.length} companies=${companies.length} companiesSource=${companiesSource || "NONE"}`);
   console.log(`Merge: salesYearsRows(AX >=2026)=${salesYearsRows.length} pre-2026 AX sales rows excluded (HIST owns <2026)=${pre2026Sales}; supplierRows=${supplierRows.length} supplierMonthlyRows=${supplierMonthlyRows.length} vendTransRows=${vendTransRows.length} paymentsSource=${paymentsSource || "NONE"} pre-2026 AX purchase rows excluded (fallback only)=${pre2026Purchase}`);
 
   // Encrypt: gzip, then AES-GCM-256 with PBKDF2 310000 / SHA-256 — same as sales-dashboard.
