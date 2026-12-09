@@ -1,0 +1,45 @@
+name: Update AX snapshot
+
+on:
+  schedule:
+    - cron: '3,13,23,33,43,53 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ax-snapshot-update
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Fetch AX OData and publish encrypted snapshot
+        env:
+          AX_TENANT_ID: ${{ secrets.AX_TENANT_ID }}
+          AX_CLIENT_ID: ${{ secrets.AX_CLIENT_ID }}
+          AX_CLIENT_SECRET: ${{ secrets.AX_CLIENT_SECRET }}
+          AX_SERVER: ${{ secrets.AX_SERVER }}
+          DASHBOARD_PASSWORD: ${{ secrets.DASHBOARD_PASSWORD }}
+        run: node scripts/update-from-ax.mjs
+      - name: Commit snapshot and refresh last update date
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add snap.json updater-status.json
+          if git diff --cached --quiet; then
+            echo "nothing to commit"
+            exit 0
+          fi
+          if python3 -c "import json; exit(0 if json.load(open('updater-status.json'))['liveChanged'] else 1)"; then
+            git commit -m "Update AX snapshot"
+          else
+            git commit -m "Refresh last update date"
+          fi
+          git push
