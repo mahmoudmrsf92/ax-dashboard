@@ -32,6 +32,15 @@ const REQUEST_TIMEOUT_MS = 60000;
 const PAGE_TOP = 5000;
 const MAX_ROWS_PER_ENTITY = 200000;
 const LIVE_FROM = "2026-01-01"; // updater only needs 2026+; HIST owns <2026
+
+// --- STOP ORDER (2026-12-09, Mahmoud: "وقف الباقي" / "هات داتا العملا بس") ---
+// CUSTOMERS-ONLY RUN: this run fetches CustomersV3 ONLY. Sales, purchases,
+// inventory, VendTrans and supplier statements are PAUSED, not deleted —
+// their code is intact below and is skipped via the CUSTOMERS_ONLY guards.
+// To bring everything back, set CUSTOMERS_ONLY = false and re-run.
+// The other tabs stay in the page; they simply show no new data until then.
+const CUSTOMERS_ONLY = true;
+const PAUSED_ENTITIES = ["sales", "purchases", "inventory", "suppliers", "salesYears", "monthly"];
 const elapsed = (t0) => ((Date.now() - t0) / 1000).toFixed(1) + "s";
 async function fetchWithTimeout(url, opts = {}) {
   const ctrl = new AbortController();
@@ -395,6 +404,47 @@ async function main() {
   const failedEntities = [];
   function track(label, r) { if (!r.ok) failedEntities.push(label); return r.rows; }
 
+  // --- CUSTOMERS FIRST — this run's priority (Mahmoud: customers only, now). ---
+  // ALL customers, master data, NO date filter. Fields verified from Microsoft
+  // Learn (Customers V3 entity, OData public collection CustomersV3, entity
+  // CustomerV3): CustomerAccount = PK, OrganizationName = org name (Customer
+  // definitions calls it NAME), CustomerGroupId, SaleCurrencyCode (spelled
+  // Sale-, not Sales-), PaymentTerms, PaymentMethod, PartyType,
+  // PersonFirstName/PersonLastName, AddressCity, AddressCountryRegionId,
+  // AddressDescription. NO DataAreaId in any $select (live 400 on other
+  // entities — system field, not selectable). No Status/Blocked or phone field
+  // exists on CustomersV3 — status shows PartyType, contact shows address.
+  const customers = track("CustomersV3", await fetchEntityResilient(token, "CustomersV3",
+    ["CustomersV3", "Customers", "CustomersV2"],
+    ["CustomerAccount,OrganizationName,CustomerGroupId,SaleCurrencyCode,PaymentTerms,PaymentMethod,PartyType,PersonFirstName,PersonLastName,AddressCity,AddressCountryRegionId,AddressDescription",
+     "CustomerAccount,OrganizationName",
+     null]));
+  const _custSeen = new Map();
+  const customersRows = customers
+    .map((r) => {
+      const account = pick(r, "CustomerAccount", "CustomerNumber", "AccountNum", "CustomerId") || "";
+      if (!account || _custSeen.has(account)) return null;
+      _custSeen.set(account, true);
+      const personName = [pick(r, "PersonFirstName"), pick(r, "PersonMiddleName"), pick(r, "PersonLastName")].filter(Boolean).join(" ");
+      const name = pick(r, "OrganizationName", "Name", "CustomerName", "Organization", "SearchName") || personName || account;
+      const contact = pick(r, "AddressDescription", "Phone", "PrimaryPhone", "Telephone", "Address") ||
+        [pick(r, "AddressCity"), pick(r, "AddressState"), pick(r, "AddressCountryRegionId"), pick(r, "AddressZipCode")].filter(Boolean).join("، ") || "—";
+      return [
+        account,
+        name,
+        pick(r, "CustomerGroupId", "CustomerGroup", "GroupId") || "—",
+        pick(r, "PaymentTerms", "PaymTermId", "TermsOfPayment") || "—",
+        pick(r, "SaleCurrencyCode", "SalesCurrencyCode", "CurrencyCode", "Currency") || "—",
+        pick(r, "Blocked", "Status", "PartyType") || "—",
+        contact,
+      ];
+    })
+    .filter(Boolean)
+    .sort((a, b) => String(a[1]).localeCompare(String(b[1]), "ar"));
+  const customersCount = customersRows.length;
+  console.log(`Customers aggregated: ${customersCount} customersRows (CustomersV3, no date filter — master data)`);
+  if (CUSTOMERS_ONLY) console.log(`CUSTOMERS-ONLY RUN: ${PAUSED_ENTITIES.join(", ")} paused (code kept) — other tabs will show no new data until CUSTOMERS_ONLY=false.`);
+
   // ROOT CAUSES (live evidence, runs #1-#2, + Microsoft Learn):
   // - Run #2: VendorName 400s on VendorV2 ("Could not find a property named
   //   'VendorName' on type 'Microsoft.Dynamics.DataEntities.VendorV2'") and
@@ -432,13 +482,13 @@ async function main() {
   // InventorySitesOnHandV2 — and on-hand entities carry no UnitCost.
 
   // Vendors / products first: they give names for vendor / family / material indexes.
-  const vendors = track("VendorsV2", await fetchEntityResilient(token, "VendorsV2",
+  const vendors = CUSTOMERS_ONLY ? [] : track("VendorsV2", await fetchEntityResilient(token, "VendorsV2",
     ["VendorsV2", "Vendors"],
     ["VendorAccountNumber", "VendorAccountNumber,OrganizationName", null])); // NO DataAreaId, NO VendorName (both 400 live)
-  const products = track("ReleasedProducts", await fetchEntityResilient(token, "ReleasedProducts",
+  const products = CUSTOMERS_ONLY ? [] : track("ReleasedProducts", await fetchEntityResilient(token, "ReleasedProducts",
     ["ReleasedProductsV2", "ReleasedProducts"],
     ["ItemNumber,ProductNumber", "ItemNumber,ProductNumber,SearchName,PrimaryVendorAccountNumber,UnitCost", null])); // NO ProductName here — it does not exist on ReleasedProductV2 (Learn); use ProductsV2 below
-  const productsV2 = track("ProductsV2", await fetchEntityResilient(token, "ProductsV2",
+  const productsV2 = CUSTOMERS_ONLY ? [] : track("ProductsV2", await fetchEntityResilient(token, "ProductsV2",
     ["ProductsV2"],
     ["ProductNumber", "ProductNumber,ProductName", null]));
 
@@ -471,7 +521,7 @@ async function main() {
   }
 
   // Sales order headers: date (+ customer) per SalesOrderNumber.
-  const salesHeaders = track("SalesOrderHeaders", await fetchEntityResilient(token, "SalesOrderHeaders",
+  const salesHeaders = CUSTOMERS_ONLY ? [] : track("SalesOrderHeaders", await fetchEntityResilient(token, "SalesOrderHeaders",
     ["SalesOrderHeadersV2", "SalesOrderHeaders"],
     ["SalesOrderNumber,RequestedReceiptDate", "SalesOrderNumber,RequestedReceiptDate,ConfirmedShippingDate,OrderingCustomerAccountNumber", null])); // NO DataAreaId (live 400 on SalesOrderHeaderV2)
   const salesHeaderDate = new Map();
@@ -484,13 +534,13 @@ async function main() {
   // 2026+ ONLY in the query: HIST owns <2026 in the client, and 14670 headers
   // mean all-time lines would be enormous. Filtered first; if the filter
   // returns 0 rows the fetcher retries without it (see fetchEntityResilient).
-  const salesLines = track("SalesOrderLines", await fetchEntityResilient(token, "SalesOrderLines",
+  const salesLines = CUSTOMERS_ONLY ? [] : track("SalesOrderLines", await fetchEntityResilient(token, "SalesOrderLines",
     ["SalesOrderLines", "SalesOrderLinesV2"],
     ["SalesOrderNumber,ItemNumber,OrderedSalesQuantity,SalesPrice,LineAmount,RequestedShippingDate", "SalesOrderNumber,ItemNumber,OrderedSalesQuantity,SalesPrice,LineAmount", "SalesOrderNumber,ItemNumber,LineAmount", null],
     { filter: `RequestedShippingDate ge ${LIVE_FROM}` }));
 
   // Purchase order headers: vendor + date per PurchaseOrderNumber.
-  const purchaseHeaders = track("PurchaseOrderHeaders", await fetchEntityResilient(token, "PurchaseOrderHeaders",
+  const purchaseHeaders = CUSTOMERS_ONLY ? [] : track("PurchaseOrderHeaders", await fetchEntityResilient(token, "PurchaseOrderHeaders",
     ["PurchaseOrderHeadersV2", "PurchaseOrderHeaders"],
     ["PurchaseOrderNumber,OrderVendorAccountNumber", "PurchaseOrderNumber,OrderVendorAccountNumber,RequestedDeliveryDate", null])); // NO DataAreaId
   const purchaseHeader = new Map();
@@ -503,12 +553,12 @@ async function main() {
     });
   }
 
-  const purchaseLines = track("PurchaseOrderLines", await fetchEntityResilient(token, "PurchaseOrderLines",
+  const purchaseLines = CUSTOMERS_ONLY ? [] : track("PurchaseOrderLines", await fetchEntityResilient(token, "PurchaseOrderLines",
     ["PurchaseOrderLinesV2", "PurchaseOrderLines", "PurchaseOrderLine"],
     ["PurchaseOrderNumber,ItemNumber,OrderedPurchaseQuantity,PurchasePrice,LineAmount", "PurchaseOrderNumber,ItemNumber,OrderedPurchaseQuantity,PurchasePrice,LineAmount,RequestedDeliveryDate", "PurchaseOrderNumber,ItemNumber,LineAmount", null],
     { filter: `RequestedDeliveryDate ge ${LIVE_FROM}` }));
 
-  const inventory = track("InventoryOnHand", await fetchEntityResilient(token, "InventoryOnHand",
+  const inventory = CUSTOMERS_ONLY ? [] : track("InventoryOnHand", await fetchEntityResilient(token, "InventoryOnHand",
     ["WarehousesOnHandV2", "InventorySitesOnHandV2", "InventoryOnHandAggregatedByWarehouse", "CDSInventoryOnHand"],
     ["ItemNumber,InventorySiteId,InventoryWarehouseId,AvailableOnHandQuantity,PhysicalQuantity", "ItemNumber,AvailableOnHandQuantity", null]));
 
@@ -642,7 +692,7 @@ async function main() {
   // payments=|paySigned|, balance=invoices-payments). The raw signed AmountMST
   // is kept untouched in vendTransRows, with vendTransSigns recorded so the
   // client can rebuild a running balance without inventing a sign.
-  const vendTrans = await fetchVendorTransactions(token);
+  const vendTrans = CUSTOMERS_ONLY ? { label: null, collection: null, total: 0, usable: 0, rows: [], filterUsed: null } : await fetchVendorTransactions(token);
   const paymentsSource = vendTrans.label || null;
   console.log(`VendTrans source: ${paymentsSource || "NONE"} (${vendTrans.collection || "-"}) rows=${vendTrans.total} usable=${vendTrans.usable} filterUsed=${vendTrans.filterUsed || "(none)"}`);
   let supplierRows = [];
@@ -778,9 +828,9 @@ async function main() {
 
   // VendTrans failure is also a partial failure (supplier statement falls
   // back to purchase lines with payments null) — record it, don't throw.
-  if (!paymentsSource) failedEntities.push("VendTrans");
+  if (!CUSTOMERS_ONLY && !paymentsSource) failedEntities.push("VendTrans");
   const partial = failedEntities.length > 0;
-  const totalRows = salesRows.length + purchaseRows.length + inventoryRows.length + vendTransRows.length;
+  const totalRows = customersRows.length + salesRows.length + purchaseRows.length + inventoryRows.length + vendTransRows.length;
   if (totalRows === 0) {
     // NOTHING returned usable data from any entity — publishing an empty
     // snapshot would wipe the dashboard, so fail loudly instead. The log
@@ -808,8 +858,12 @@ async function main() {
     paymentsSource,
     vendTransRows,
     vendTransSigns,
+    customersRows,
+    customersCount,
+    customersOnly: CUSTOMERS_ONLY,
+    pausedEntities: CUSTOMERS_ONLY ? PAUSED_ENTITIES : [],
   };
-  console.log(`Aggregated: salesRows=${salesRows.length} purchaseRows=${purchaseRows.length} inventoryRows=${inventoryRows.length} vendors=${vendorList.length}`);
+  console.log(`Aggregated: customersRows=${customersRows.length} salesRows=${salesRows.length} purchaseRows=${purchaseRows.length} inventoryRows=${inventoryRows.length} vendors=${vendorList.length}`);
   console.log(`Merge: salesYearsRows(AX >=2026)=${salesYearsRows.length} pre-2026 AX sales rows excluded (HIST owns <2026)=${pre2026Sales}; supplierRows=${supplierRows.length} supplierMonthlyRows=${supplierMonthlyRows.length} vendTransRows=${vendTransRows.length} paymentsSource=${paymentsSource || "NONE"} pre-2026 AX purchase rows excluded (fallback only)=${pre2026Purchase}`);
 
   // Encrypt: gzip, then AES-GCM-256 with PBKDF2 310000 / SHA-256 — same as sales-dashboard.
