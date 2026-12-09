@@ -94,6 +94,7 @@ tbody tr:hover td{background:var(--soft)}
    PBKDF2(password, salt, 310000, SHA-256) -> AES-GCM-256, gzip plaintext JSON.
    Payload: {generatedAt, source:"AX OData", customersRows:[[account,name,group,
    paymentTerms,currency,status,contact,balance]], customersCount,
+   companies:[[code,name]], companiesCount, companiesSource,
    customersOnly:true, custTransRows:[[custIdx,transDate,kind,invoice,voucher,
    amountMST,amountCur,dueDate,settled,closed]], custTransSource, totalDebt,
    debtorsCount}
@@ -155,6 +156,7 @@ function viewCustomers() {
   const anyBalance = all.some(r => r.bal != null);
   const cards = [
     ["عدد العملاء", rows.length, q ? "من إجمالي " + all.length : "كل العملاء من AX"],
+    ["عدد الشركات", DATA.companiesCount ?? null, "شركات AX في الـ API"],
     ["إجمالي مديونية العملاء", anyBalance ? totalDebt : null, "فواتير − تحصيلات"],
     ["عدد العملاء المدينين", anyBalance ? debtors : null, "رصيد أكبر من صفر"],
     ["مجموعات العملاء", groups, ""],
@@ -172,6 +174,11 @@ function viewCustomers() {
     "المصدر: AX OData · CustomersV3 (كل العملاء، بيانات أساسية من غير فلتر تاريخ — رقم العميل CustomerAccount، والاسم OrganizationName)."
     + " المديونية من CustTrans" + (DATA.custTransSource ? " عبر " + DATA.custTransSource : "") + " (فواتير − تحصيلات، بالعملة المحاسبية؛ صفوف ما قبل 2026 أرصدة افتتاحية وتدخل في المديونية، و«—» يعني مصدر CustTrans مش متاح)."
     + " الداشبورد ده عملاء بس حالياً — باقي التبويبات اتشالت."));
+  const coList = DATA.companies || [];
+  view.append(el("p", {className: "note"},
+    coList.length
+      ? "عدد الشركات في AX: " + coList.length + " — " + coList.map(([c, n]) => c + " — " + n).join("، ") + ". (التقسيم حسب الشركة مش متاح لأن DataAreaId مش قابل للاختيار في CustomersV3.)"
+      : "عدد الشركات: غير معروف في هذه النسخة — حدّث البيانات من GitHub Actions."));
   const table = el("table");
   table.append(el("thead", {}, el("tr", {},
     el("th", {}, "رقم العميل"), el("th", {}, "اسم العميل"), el("th", {}, "مجموعة العميل"),

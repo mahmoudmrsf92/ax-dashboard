@@ -12,6 +12,14 @@
 
 **المصدر (بيتجرب بالترتيب، أول واحد يرجّع صفوف صالحة يكسب):** `CustTransBiEntity` (المجموعة `CustTransBiEntities` — كيان BI للقراءة فقط لحركات العملاء)، ثم `CustVendTrans`، ثم `CustTransCDREntity`، ثم `CustTransEntity`، ثم `BusinessDocumentCustTransEntity`، ثم `CustomerInvoiceTransactions` / `CustInvoiceJour` للمراجعة. الحقول: `AccountNum, TransDate, TransType, AmountCur, AmountMST, Invoice, Voucher, DueDate, SettleAmountMST, Closed, CurrencyCode`. أنواع الحركة بنفس `LedgerTransType` بتاع `VendTrans`: فاتورة = 2 Sales / 8 Cust، تحصيل = 15 Payment / 24 Settlement / 19 BillOfExchange، خصم/إلغاء = 27 CashDiscount / 35 WriteOff. المحدّث بيحتفظ بكل حركة في `custTransRows` (توقيع `AmountMST` زي ما AX خزّنه، من غير اختراع إشارة) وبيسجّل مصدره في `custTransSource`.
 
+## عدد الشركات
+
+كارت **عدد الشركات** فوق جدول العملاء، وتحته سطر بيسرد كل شركة (الكود — الاسم). المحدّث بيجيب قائمة الشركات من AX مع العملاء في نفس التشغيلة.
+
+**المصدر (بيتجرب بالترتيب، أول واحد يرجّع صفوف صالحة يكسب):** `CompaniesV2` (كيان "Legal entities" القياسي — تحته جدول `CompanyInfo`، وكود الشركة هو `DataArea` الأربع حروف، زي USMF)، ثم `Companies`، ثم `CompanyInfoCDREntities` (كيان قراءة فقط موثّق لنفس الجدول: الحقل المفتاح `DataArea` "Company ID of the legal entity" والاسم `Name` الإلزامي)، ثم `LegalEntities`. الحقول: `DataArea,Name` أولاً، ثم `Name` بس، ثم من غير `$select`. ملحوظة: `DataAreaId` (بـ "Id") بيعمل 400 في الـ `$select` على الكيانات التانية — أما `DataArea` (من غير "Id") فهو اسم الحقل الموثّق هنا، ولو عمل 400 على `CompaniesV2` المحدّث بيقع على البديل تلقائياً. الشركات بيانات عامة (مش أسرار)، فأسماؤها وأكوادها بتتسجّل في لوج التشغيلة عادي.
+
+**ليه مفيش تقسيم عملاء حسب الشركة؟** لأن `DataAreaId` مش قابل للاختيار في `CustomersV3` (بيعمل 400 — حقل نظام)، فصفوف العملاء نفسها مش شايلة الشركة بتاعتها. العدد والأسماء صح، والتقسيم محتاج كيان عملاء مخصّص يكشف `DataAreaId` أو يرجّع العملاء شركة شركة — لو اتعمل، المحدّث يتعدّل بسهولة. لو مصدر الشركات مش متاح، الكارت بيظهر «—» والعملاء بينشروا عادي (partial).
+
 ## العملاء بس — باقي التبويبات اتشالت
 
 بأمر محمود «شيل باقي التبويبات دلوقتي»: التبويبات اللي كانت موجودة (الرئيسية، المبيعات والربحية، المشتريات، المخزون، مقارنة بالشهور، كشوف الموردين، مبيعات السنين) **اتشالت من الصفحة خالص** — مش متوقفة مؤقتاً بس. المحدّث لسه في وضع العملاء بس (`CUSTOMERS_ONLY = true` في أول `scripts/update-from-ax.mjs`) وبيجيب داتا العملاء بس.
@@ -28,7 +36,7 @@
 
 ## التحديث التلقائي
 
-مهمة GitHub Actions «Update AX snapshot» بتشتغل كل 10 دقائق (جدول `3,13,23,33,43,53`)، وعمليًا تشغيل GitHub المجدول بيكون كل ساعة تقريبًا. السكربت `scripts/update-from-ax.mjs` (Node بدون أي مكتبات خارجية) بيجيب توكن من Microsoft ببيانات التطبيق، ويقرا العملاء بس من `CustomersV3` ومديونيتهم من `CustTrans`، ويجمّعها وينشر `snap.json` المشفرة و`updater-status.json`. الصفحة المفتوحة بتفحص `snap.json` كل دقيقة وتتحدث لوحدها من غير ما تحتاج تحديث يدوي.
+مهمة GitHub Actions «Update AX snapshot» بتشتغل كل 10 دقائق (جدول `3,13,23,33,43,53`)، وعمليًا تشغيل GitHub المجدول بيكون كل ساعة تقريبًا. السكربت `scripts/update-from-ax.mjs` (Node بدون أي مكتبات خارجية) بيجيب توكن من Microsoft ببيانات التطبيق، ويقرا العملاء بس من `CustomersV3` ومديونيتهم من `CustTrans` وقائمة الشركات من `CompaniesV2`، ويجمّعها وينشر `snap.json` المشفرة و`updater-status.json`. الصفحة المفتوحة بتفحص `snap.json` كل دقيقة وتتحدث لوحدها من غير ما تحتاج تحديث يدوي.
 
 ## GitHub Secrets المطلوبة
 
