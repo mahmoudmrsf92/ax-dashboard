@@ -21,6 +21,28 @@ const SERVER = process.env.AX_SERVER.replace(/\/$/, "");
 const PASSWORD = process.env.DASHBOARD_PASSWORD;
 const RUN = process.env.GITHUB_RUN_NUMBER || "1";
 
+// --- Performance / observability (run #2 fix) ---
+// Run #2 went silent for 18 minutes after SalesOrderHeaders: it fetched
+// SalesOrderLines for ALL time with select=(none) (full-entity payloads,
+// $top=10000, no per-page logs, no timeout) after the 400s had forced every
+// entity onto the slow fallback. Fix: lean $select first, $top=5000,
+// per-page progress, 60s per-request timeout, per-entity row cap, and
+// 2026+ date filters in the query (HIST owns pre-2026 in the client).
+const REQUEST_TIMEOUT_MS = 60000;
+const PAGE_TOP = 5000;
+const MAX_ROWS_PER_ENTITY = 200000;
+const LIVE_FROM = "2026-01-01"; // updater only needs 2026+; HIST owns <2026
+const elapsed = (t0) => ((Date.now() - t0) / 1000).toFixed(1) + "s";
+async function fetchWithTimeout(url, opts = {}) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    return await fetch(url, { ...opts, signal: ctrl.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function cairoNow() {
   return new Date().toLocaleString("en-CA", { timeZone: "Africa/Cairo", hour12: false })
     .replace(", ", " ").slice(0, 16);
@@ -71,45 +93,92 @@ async function getToken() {
 // Actions log shows WHY, not just "HTTP 400". Never throws for an entity —
 // returns { rows, ok, collection, selectUsed, errors } so the caller can
 // publish a partial snapshot instead of failing the whole run.
-async function fetchEntityResilient(token, label, collections, selects) {
-  const errors = [];
-  for (const collection of collections) {
-    for (const select of selects) {
-      let url = `${SERVER}/data/${collection}?$top=10000&cross-company=true`;
-      if (select) url = `${SERVER}/data/${collection}?$select=${select}&$top=10000&cross-company=true`;
-      const rows = [];
-      let next = url;
-      let ok = true;
-      try {
-        while (next) {
-          const res = await fetch(next, { headers: { Authorization: `Bearer ${token}`, Accept: "application/json" } });
-          if (!res.ok) {
-            const err = await odataErrorText(res);
-            errors.push(`${collection} select=${select || "(none)"} -> ${err}`);
-            console.log(`OData ${label} try ${collection} select=${select || "(none)"} failed: ${err}`);
-            ok = false;
-            break;
+async function fetchEntityResilient(token, label, collections, selects, opts = {}) {
+  // opts: { filter?: string, maxRows?: number }
+  // Tries collections x $select variants in order (lean first, select=(none)
+  // LAST and only as fallback — it returns full-entity payloads and is slow).
+  // First HTTP 200 wins. Logs progress on EVERY page, elapsed time, and the
+  // FULL OData error body on every failure. Never throws: returns
+  // { rows, ok, collection, selectUsed, errors, capped } so the caller can
+  // publish a partial snapshot instead of failing the whole run.
+  // If a $filter is given and every filtered variant returns 0 rows, retries
+  // once without the filter (a date field may be sparsely populated) and logs
+  // a warning — an empty result must never silently wipe the dashboard.
+  const maxRows = opts.maxRows || MAX_ROWS_PER_ENTITY;
+  async function attempt(filter) {
+    const errors = [];
+    for (const collection of collections) {
+      for (const select of selects) {
+        const params = new URLSearchParams();
+        if (select) params.set("$select", select);
+        params.set("$top", String(PAGE_TOP));
+        params.set("cross-company", "true");
+        if (filter) params.set("$filter", filter);
+        const base = `${SERVER}/data/${collection}?${params.toString()}`;
+        const rows = [];
+        let next = base;
+        let page = 0;
+        let ok = true;
+        let capped = false;
+        const t0 = Date.now();
+        try {
+          while (next) {
+            page++;
+            let res;
+            try {
+              res = await fetchWithTimeout(next, { headers: { Authorization: `Bearer ${token}`, Accept: "application/json" } });
+            } catch (e) {
+              const msg = e && e.name === "AbortError" ? `request timed out after ${REQUEST_TIMEOUT_MS / 1000}s` : (e && e.message ? e.message : String(e));
+              errors.push(`${collection} select=${select || "(none)"} -> timeout/network: ${msg}`);
+              console.log(`OData ${label} try ${collection} select=${select || "(none)"} failed (timeout/network): ${msg}`);
+              ok = false; break;
+            }
+            if (!res.ok) {
+              const err = await odataErrorText(res);
+              errors.push(`${collection} select=${select || "(none)"} -> ${err}`);
+              console.log(`OData ${label} try ${collection} select=${select || "(none)"} failed: ${err}`);
+              ok = false; break;
+            }
+            const data = await res.json();
+            const chunk = Array.isArray(data.value) ? data.value : [];
+            rows.push(...chunk);
+            console.log(`${label}: page ${page}, ${rows.length} rows so far (${elapsed(t0)}) via ${collection} select=${select || "(none)"}${filter ? " filter=" + filter : ""}`);
+            if (rows.length >= maxRows) {
+              capped = true;
+              console.log(`WARNING ${label}: hit row cap ${maxRows} — stopping pagination, snapshot will be PARTIAL for this entity`);
+              next = null; break;
+            }
+            next = data["@odata.nextLink"] || null;
           }
-          const data = await res.json();
-          const page = Array.isArray(data.value) ? data.value : [];
-          rows.push(...page);
-          next = data["@odata.nextLink"] || null;
+        } catch (e) {
+          errors.push(`${collection} select=${select || "(none)"} -> ${e && e.message ? e.message : e}`);
+          console.log(`OData ${label} try ${collection} failed (network/parse): ${e && e.message ? e.message : e}`);
+          ok = false;
         }
-      } catch (e) {
-        errors.push(`${collection} select=${select || "(none)"} -> ${e && e.message ? e.message : e}`);
-        console.log(`OData ${label} try ${collection} failed (network/parse): ${e && e.message ? e.message : e}`);
-        ok = false;
+        if (ok) {
+          if (!select) console.log(`WARNING ${label}: using select=(none) fallback on ${collection} — full-entity payload, slow by design`);
+          console.log(`${label}: DONE ${rows.length} rows via ${collection} select=${select || "(none)"} in ${elapsed(t0)}${capped ? " (CAPPED)" : ""}`);
+          return { rows, ok: true, collection, selectUsed: select, errors, capped };
+        }
       }
-      if (ok) {
-        console.log(`${label}: ${rows.length} rows via ${collection} select=${select || "(none)"}`);
-        return { rows, ok: true, collection, selectUsed: select, errors };
-      }
-      // A $select failure means "try a smaller select on the SAME collection"
-      // — do not jump to the next collection until all selects are tried.
     }
+    return { rows: [], ok: false, collection: null, selectUsed: null, errors, capped: false };
   }
-  console.log(`OData ${label}: ALL variants failed. Errors: ${errors.join(" ;; ")}`);
-  return { rows: [], ok: false, collection: null, selectUsed: null, errors };
+  const t0 = Date.now();
+  console.log(`Fetching ${label}...${opts.filter ? " filter=" + opts.filter : ""}`);
+  let r = await attempt(opts.filter || null);
+  if (r.ok && r.rows.length === 0 && opts.filter) {
+    console.log(`WARNING ${label}: date filter returned 0 rows — retrying WITHOUT filter (date field may be sparsely populated)`);
+    r = await attempt(null);
+  }
+  if (!r.ok && opts.filter) {
+    // A bad filter (e.g. date-literal syntax the server rejects) must not
+    // fail the whole entity: every variant above carried the same filter.
+    console.log(`WARNING ${label}: all filtered variants failed — retrying WITHOUT filter`);
+    r = await attempt(null);
+  }
+  if (!r.ok) console.log(`OData ${label}: ALL variants failed in ${elapsed(t0)}. Errors: ${r.errors.join(" ;; ")}`);
+  return r;
 }
 
 async function fetchAll(token, entity, select) {
@@ -167,7 +236,7 @@ const VENDTRANS_ATTEMPTS = [
   { label: "VendInvoiceJour", collections: ["VendInvoiceJour", "VendInvoiceJours"] },
 ];
 const VENDTRANS_SELECTS = [
-  "AccountNum,TransDate,TransType,AmountCur,AmountMST,Invoice,Voucher,DueDate,SettleAmountCur,SettleAmountMST,Closed,CurrencyCode,PaymMode,PaymReference,Txt,DataAreaId",
+  "AccountNum,TransDate,TransType,AmountCur,AmountMST,Invoice,Voucher,DueDate,SettleAmountCur,SettleAmountMST,Closed,CurrencyCode,PaymMode,PaymReference,Txt", // NOTE: no DataAreaId — not a selectable OData property (live 400, run #2)
   "AccountNum,TransDate,TransType,AmountMST,Invoice,Voucher",
   "AccountNum,TransDate,TransType,AmountCur",
   null, // full entity, no $select — last resort if a field in the list is missing
@@ -228,17 +297,36 @@ function vtKind(r) {
   if (r.PaymMode || r.PaymId) return "Payment";
   return "Other";
 }
-async function fetchAllTry(token, collection, select) {
+async function fetchAllTry(token, collection, select, filter) {
+  // Paged fetch with 60s per-request timeout, $top=5000, per-page progress
+  // and a row cap. Throws on HTTP error (caller logs the full OData body).
+  const params = new URLSearchParams();
+  if (select) params.set("$select", select);
+  params.set("$top", String(PAGE_TOP));
+  params.set("cross-company", "true");
+  if (filter) params.set("$filter", filter);
+  let url = `${SERVER}/data/${collection}?${params.toString()}`;
   const rows = [];
-  let url = select
-    ? `${SERVER}/data/${collection}?$select=${select}&$top=10000&cross-company=true`
-    : `${SERVER}/data/${collection}?$top=10000&cross-company=true`;
+  let page = 0;
+  const t0 = Date.now();
   while (url) {
-    const res = await fetch(url, { headers: { Authorization: `Bearer ${token}`, Accept: "application/json" } });
+    page++;
+    let res;
+    try {
+      res = await fetchWithTimeout(url, { headers: { Authorization: `Bearer ${token}`, Accept: "application/json" } });
+    } catch (e) {
+      if (e && e.name === "AbortError") throw new Error(`request timed out after ${REQUEST_TIMEOUT_MS / 1000}s`);
+      throw e;
+    }
     if (!res.ok) throw new Error(await odataErrorText(res));
     const data = await res.json();
-    const page = Array.isArray(data.value) ? data.value : [];
-    rows.push(...page);
+    const chunk = Array.isArray(data.value) ? data.value : [];
+    rows.push(...chunk);
+    console.log(`VendTrans ${collection}: page ${page}, ${rows.length} rows so far (${elapsed(t0)})`);
+    if (rows.length >= MAX_ROWS_PER_ENTITY) {
+      console.log(`WARNING VendTrans ${collection}: hit row cap ${MAX_ROWS_PER_ENTITY} — stopping pagination`);
+      break;
+    }
     url = data["@odata.nextLink"] || null;
   }
   return rows;
@@ -248,36 +336,45 @@ async function fetchAllTry(token, collection, select) {
 // entity returns rows but most are unusable (missing fields), the next entity
 // is tried and the more usable result wins; the attempt is logged either way.
 async function fetchVendorTransactions(token) {
-  const tried = [];
-  let best = null;
-  for (const attempt of VENDTRANS_ATTEMPTS) {
-    for (const collection of attempt.collections) {
-      for (const select of VENDTRANS_SELECTS) {
-        let rows;
-        try {
-          rows = await fetchAllTry(token, collection, select);
-        } catch (e) {
-          console.log(`VendTrans try ${collection} select=${select ? "listed" : "none"} failed: ${e && e.message ? e.message : e}`);
-          continue;
+  // Tries entities in order; FIRST entity with usable rows wins. Tries the
+  // 2026+ date filter FIRST (TransDate ge 2026-01-01 — pre-2026 is HIST/Drive
+  // in the client); if NO entity returns usable filtered rows, retries the
+  // whole list WITHOUT the filter and logs a warning, so a sparsely populated
+  // TransDate can never silently wipe pre-2026 supplier history.
+  const VT_FILTER = `TransDate ge ${LIVE_FROM}`;
+  for (const filter of [VT_FILTER, null]) {
+    if (filter === null) console.log("WARNING VendTrans: date filter returned nothing usable — retrying WITHOUT TransDate filter");
+    const tried = [];
+    let best = null;
+    for (const attempt of VENDTRANS_ATTEMPTS) {
+      for (const collection of attempt.collections) {
+        for (const select of VENDTRANS_SELECTS) {
+          let rows;
+          try {
+            rows = await fetchAllTry(token, collection, select, filter);
+          } catch (e) {
+            console.log(`VendTrans try ${collection} select=${select ? "listed" : "none"}${filter ? " filter=" + filter : ""} failed: ${e && e.message ? e.message : e}`);
+            continue;
+          }
+          tried.push(collection);
+          if (!rows.length) { console.log(`VendTrans try ${collection}: 0 rows`); continue; }
+          const usable = rows.filter((r) => vtAccount(r) && vtDateStr(r) && (r.AmountMST != null || r.AmountCur != null || r.Amount != null)).length;
+          const ratio = usable / rows.length;
+          console.log(`VendTrans try ${collection} (${attempt.label}): ${rows.length} rows, usable ${usable} (${Math.round(ratio * 100)}%)${filter ? " filter=" + filter : ""}`);
+          const cand = { label: attempt.label, collection, rows, usable, total: rows.length, ratio };
+          if (!best || cand.usable > best.usable) best = cand;
+          if (ratio >= 0.8) return { ...cand, tried, filterUsed: filter };
+          break; // a select worked for this collection — do not retry other selects
         }
-        tried.push(collection);
-        if (!rows.length) { console.log(`VendTrans try ${collection}: 0 rows`); continue; }
-        const usable = rows.filter((r) => vtAccount(r) && vtDateStr(r) && (r.AmountMST != null || r.AmountCur != null || r.Amount != null)).length;
-        const ratio = usable / rows.length;
-        console.log(`VendTrans try ${collection} (${attempt.label}): ${rows.length} rows, usable ${usable} (${Math.round(ratio * 100)}%)`);
-        const cand = { label: attempt.label, collection, rows, usable, total: rows.length, ratio };
-        if (!best || cand.usable > best.usable) best = cand;
-        if (ratio >= 0.8) return { ...cand, tried };
-        // Otherwise keep looking: a later entity may expose the fields fully.
-        break; // a select worked for this collection — do not retry other selects
+        if (best && best.ratio >= 0.8) break;
       }
       if (best && best.ratio >= 0.8) break;
     }
-    if (best && best.ratio >= 0.8) break;
+    if (best && best.usable > 0) return { ...best, tried, filterUsed: filter };
+    console.log(`VendTrans pass filter=${filter || "(none)"}: no usable rows from ${tried.join(", ") || "any entity"}`);
   }
-  if (best && best.usable > 0) return { ...best, tried };
-  console.log(`PAYMENTS_ENTITY_NOT_FOUND: tried ${tried.join(", ") || VENDTRANS_ATTEMPTS.map((a) => a.label).join(", ")} — no VendTrans entity returned usable rows. Ask the AX admin to publish a custom VendTrans entity or check <AX_SERVER>/data/$metadata.`);
-  return { label: null, collection: null, rows: [], usable: 0, total: 0, ratio: 0, tried };
+  console.log(`PAYMENTS_ENTITY_NOT_FOUND: tried ${VENDTRANS_ATTEMPTS.map((a) => a.label).join(", ")} — no VendTrans entity returned usable rows. Ask the AX admin to publish a custom VendTrans entity or check <AX_SERVER>/data/$metadata.`);
+  return { label: null, collection: null, rows: [], usable: 0, total: 0, ratio: 0, tried: [], filterUsed: null };
 }
 
 function parseDate(v) {
@@ -298,7 +395,21 @@ async function main() {
   const failedEntities = [];
   function track(label, r) { if (!r.ok) failedEntities.push(label); return r.rows; }
 
-  // ROOT CAUSE of run #1's 400 (best evidence, Microsoft Learn):
+  // ROOT CAUSES (live evidence, runs #1-#2, + Microsoft Learn):
+  // - Run #2: VendorName 400s on VendorV2 ("Could not find a property named
+  //   'VendorName' on type 'Microsoft.Dynamics.DataEntities.VendorV2'") and
+  //   ProductName 400s on ReleasedProductV2 — the name lives in
+  //   OrganizationName (Vendors V2, mandatory) and in Products V2
+  //   (ProductName, linked on ProductNumber); ReleasedProductV2's own name
+  //   field is SearchName (Learn field list). DataAreaId 400s on
+  //   SalesOrderHeaderV2 ("Could not find a property named 'DataAreaId'") —
+  //   it is a system field, NEVER selectable in $select on any of these types.
+  // - Run #2 then went SILENT for 18 min after SalesOrderHeaders (14670 rows):
+  //   SalesOrderLines was fetched for ALL time with select=(none),
+  //   $top=10000, no per-page log and no timeout. Fixed here with lean
+  //   $select first, $top=5000, per-page logs, 60s timeouts, row caps and
+  //   2026+ date filters in the query.
+  // - Run #1's 400 (best evidence, Microsoft Learn):
   // "Sales order lines V2" OData public collection IS "SalesOrderLines"
   // (entity SalesOrderLine) — the collection name was NOT the problem.
   // The $select was: it asked for SalesOrderDate and CustomerAccount, which
@@ -313,8 +424,9 @@ async function main() {
   // (SalesOrderHeadersV2), falling back to the line's RequestedShippingDate.
   // Same pattern everywhere: vendor/date live on the HEADER, not the line.
   // VendorsV2 key is VendorAccountNumber (not VendorAccount) and the name is
-  // VendorName; ProductsV2 key is ProductNumber (not ItemNumber) — the item
-  // number lives on ReleasedProductsV2 (ItemNumber). Inventory on-hand has
+  // OrganizationName (not VendorName); ReleasedProductsV2 key is ItemNumber
+  // (not ProductName — that lives on ProductsV2, linked on ProductNumber).
+  // Inventory on-hand has
   // no standard public collection "InventoryOnHandAggregatedByWarehouse" in
   // many versions — the working collections are WarehousesOnHandV2 /
   // InventorySitesOnHandV2 — and on-hand entities carry no UnitCost.
@@ -322,10 +434,13 @@ async function main() {
   // Vendors / products first: they give names for vendor / family / material indexes.
   const vendors = track("VendorsV2", await fetchEntityResilient(token, "VendorsV2",
     ["VendorsV2", "Vendors"],
-    ["VendorAccountNumber,VendorName,DataAreaId", "VendorAccountNumber,VendorName", null]));
-  const products = track("Products", await fetchEntityResilient(token, "Products",
-    ["ReleasedProductsV2", "ProductsV2", "ReleasedProducts"],
-    ["ItemNumber,ProductName,ProductType,DataAreaId", "ItemNumber,ProductName", "ProductNumber,ProductName,ProductType", "ProductNumber,ProductName", null]));
+    ["VendorAccountNumber", "VendorAccountNumber,OrganizationName", null])); // NO DataAreaId, NO VendorName (both 400 live)
+  const products = track("ReleasedProducts", await fetchEntityResilient(token, "ReleasedProducts",
+    ["ReleasedProductsV2", "ReleasedProducts"],
+    ["ItemNumber,ProductNumber", "ItemNumber,ProductNumber,SearchName,PrimaryVendorAccountNumber,UnitCost", null])); // NO ProductName here — it does not exist on ReleasedProductV2 (Learn); use ProductsV2 below
+  const productsV2 = track("ProductsV2", await fetchEntityResilient(token, "ProductsV2",
+    ["ProductsV2"],
+    ["ProductNumber", "ProductNumber,ProductName", null]));
 
   const vendorIdx = new Map();
   const vendorList = [];
@@ -333,19 +448,32 @@ async function main() {
     const id = pick(v, "VendorAccountNumber", "VendorAccount", "AccountNum", "VendorId") || "";
     if (!id || vendorIdx.has(id)) continue;
     vendorIdx.set(id, vendorList.length);
-    vendorList.push([id, pick(v, "VendorName", "Name", "VendorSearchName") || id]);
+    vendorList.push([id, pick(v, "OrganizationName", "VendorOrganizationName", "Name", "VendorName", "VendorSearchName", "SearchName") || id]);
   }
   const vendorOfItem = new Map(); // ItemNumber -> vendor id (filled from purchase lines below)
+  const lastCostPre = new Map(); // UnitCost from ReleasedProductsV2, filled below
   const productName = new Map();
+  const releasedPrimaryVendor = new Map(); // ItemNumber -> vendor account
   for (const p of products) {
     const item = pick(p, "ItemNumber", "ProductNumber");
-    if (item) productName.set(item, pick(p, "ProductName", "ProductSearchName") || item);
+    if (!item) continue;
+    const nm = pick(p, "SearchName", "ProductSearchName");
+    if (nm) productName.set(item, nm);
+    const pv = pick(p, "PrimaryVendorAccountNumber");
+    if (pv) releasedPrimaryVendor.set(item, pv);
+    const uc = num(p.UnitCost);
+    if (uc > 0 && !lastCostPre.has(item)) lastCostPre.set(item, uc); // UnitCost is a verified ReleasedProductsV2 field
+  }
+  for (const p of productsV2) {
+    const pn = pick(p, "ProductNumber");
+    const nm = pick(p, "ProductName", "ProductSearchName");
+    if (pn && nm && !productName.has(pn)) productName.set(pn, nm);
   }
 
   // Sales order headers: date (+ customer) per SalesOrderNumber.
   const salesHeaders = track("SalesOrderHeaders", await fetchEntityResilient(token, "SalesOrderHeaders",
     ["SalesOrderHeadersV2", "SalesOrderHeaders"],
-    ["SalesOrderNumber,OrderingCustomerAccountNumber,InvoiceCustomerAccountNumber,RequestedReceiptDate,ConfirmedShippingDate,DataAreaId", "SalesOrderNumber,RequestedReceiptDate", "SalesOrderNumber", null]));
+    ["SalesOrderNumber,RequestedReceiptDate", "SalesOrderNumber,RequestedReceiptDate,ConfirmedShippingDate,OrderingCustomerAccountNumber", null])); // NO DataAreaId (live 400 on SalesOrderHeaderV2)
   const salesHeaderDate = new Map();
   for (const h of salesHeaders) {
     const no = pick(h, "SalesOrderNumber");
@@ -353,14 +481,18 @@ async function main() {
     if (no && d) salesHeaderDate.set(String(no), d);
   }
 
+  // 2026+ ONLY in the query: HIST owns <2026 in the client, and 14670 headers
+  // mean all-time lines would be enormous. Filtered first; if the filter
+  // returns 0 rows the fetcher retries without it (see fetchEntityResilient).
   const salesLines = track("SalesOrderLines", await fetchEntityResilient(token, "SalesOrderLines",
     ["SalesOrderLines", "SalesOrderLinesV2"],
-    ["SalesOrderNumber,ItemNumber,OrderedSalesQuantity,SalesPrice,LineAmount,RequestedShippingDate", "SalesOrderNumber,ItemNumber,OrderedSalesQuantity,SalesPrice,LineAmount", "SalesOrderNumber,ItemNumber,LineAmount", null]));
+    ["SalesOrderNumber,ItemNumber,OrderedSalesQuantity,SalesPrice,LineAmount,RequestedShippingDate", "SalesOrderNumber,ItemNumber,OrderedSalesQuantity,SalesPrice,LineAmount", "SalesOrderNumber,ItemNumber,LineAmount", null],
+    { filter: `RequestedShippingDate ge ${LIVE_FROM}` }));
 
   // Purchase order headers: vendor + date per PurchaseOrderNumber.
   const purchaseHeaders = track("PurchaseOrderHeaders", await fetchEntityResilient(token, "PurchaseOrderHeaders",
     ["PurchaseOrderHeadersV2", "PurchaseOrderHeaders"],
-    ["PurchaseOrderNumber,OrderVendorAccountNumber,RequestedDeliveryDate,DeliveryDate,DataAreaId", "PurchaseOrderNumber,OrderVendorAccountNumber", "PurchaseOrderNumber", null]));
+    ["PurchaseOrderNumber,OrderVendorAccountNumber", "PurchaseOrderNumber,OrderVendorAccountNumber,RequestedDeliveryDate", null])); // NO DataAreaId
   const purchaseHeader = new Map();
   for (const h of purchaseHeaders) {
     const no = pick(h, "PurchaseOrderNumber");
@@ -373,7 +505,8 @@ async function main() {
 
   const purchaseLines = track("PurchaseOrderLines", await fetchEntityResilient(token, "PurchaseOrderLines",
     ["PurchaseOrderLinesV2", "PurchaseOrderLines", "PurchaseOrderLine"],
-    ["PurchaseOrderNumber,ItemNumber,OrderedPurchaseQuantity,PurchasePrice,LineAmount,RequestedDeliveryDate", "PurchaseOrderNumber,ItemNumber,OrderedPurchaseQuantity,PurchasePrice,LineAmount", "PurchaseOrderNumber,ItemNumber,LineAmount", null]));
+    ["PurchaseOrderNumber,ItemNumber,OrderedPurchaseQuantity,PurchasePrice,LineAmount", "PurchaseOrderNumber,ItemNumber,OrderedPurchaseQuantity,PurchasePrice,LineAmount,RequestedDeliveryDate", "PurchaseOrderNumber,ItemNumber,LineAmount", null],
+    { filter: `RequestedDeliveryDate ge ${LIVE_FROM}` }));
 
   const inventory = track("InventoryOnHand", await fetchEntityResilient(token, "InventoryOnHand",
     ["WarehousesOnHandV2", "InventorySitesOnHandV2", "InventoryOnHandAggregatedByWarehouse", "CDSInventoryOnHand"],
@@ -397,6 +530,9 @@ async function main() {
     if (!materialIdx.has(m)) { materialIdx.set(m, materials.length); materials.push(m); }
     return materialIdx.get(m);
   }
+  // Vendor per item: PrimaryVendorAccountNumber from ReleasedProductsV2
+  // first (verified field), then purchase lines (vendor lives on the HEADER).
+  for (const [item, vend] of releasedPrimaryVendor) if (!vendorOfItem.has(item)) vendorOfItem.set(item, vend);
   // Vendor per item from purchase lines (most recent purchase wins for naming).
   // Vendor lives on the purchase HEADER, not the line.
   for (const l of purchaseLines) {
@@ -417,7 +553,7 @@ async function main() {
 
   // Cost per item: last purchase price seen (used only when a sales line has
   // no cost of its own). Profit = sales - cost; null when no cost is known.
-  const lastCost = new Map();
+  const lastCost = new Map(lastCostPre); // seed: UnitCost from ReleasedProductsV2
   for (const l of purchaseLines) {
     const item = pick(l, "ItemNumber", "ProductNumber");
     if (item && num(l.PurchasePrice) > 0) lastCost.set(item, num(l.PurchasePrice));
@@ -508,7 +644,7 @@ async function main() {
   // client can rebuild a running balance without inventing a sign.
   const vendTrans = await fetchVendorTransactions(token);
   const paymentsSource = vendTrans.label || null;
-  console.log(`VendTrans source: ${paymentsSource || "NONE"} (${vendTrans.collection || "-"}) rows=${vendTrans.total} usable=${vendTrans.usable}`);
+  console.log(`VendTrans source: ${paymentsSource || "NONE"} (${vendTrans.collection || "-"}) rows=${vendTrans.total} usable=${vendTrans.usable} filterUsed=${vendTrans.filterUsed || "(none)"}`);
   let supplierRows = [];
   let supplierMonthlyRows = [];
   let vendTransRows = [];
