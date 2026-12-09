@@ -306,7 +306,7 @@ function vtKind(r) {
   if (r.PaymMode || r.PaymId) return "Payment";
   return "Other";
 }
-async function fetchAllTry(token, collection, select, filter) {
+async function fetchAllTry(token, collection, select, filter, label = "VendTrans") {
   // Paged fetch with 60s per-request timeout, $top=5000, per-page progress
   // and a row cap. Throws on HTTP error (caller logs the full OData body).
   const params = new URLSearchParams();
@@ -331,9 +331,9 @@ async function fetchAllTry(token, collection, select, filter) {
     const data = await res.json();
     const chunk = Array.isArray(data.value) ? data.value : [];
     rows.push(...chunk);
-    console.log(`VendTrans ${collection}: page ${page}, ${rows.length} rows so far (${elapsed(t0)})`);
+    console.log(`${label} ${collection}: page ${page}, ${rows.length} rows so far (${elapsed(t0)})`);
     if (rows.length >= MAX_ROWS_PER_ENTITY) {
-      console.log(`WARNING VendTrans ${collection}: hit row cap ${MAX_ROWS_PER_ENTITY} — stopping pagination`);
+      console.log(`WARNING ${label} ${collection}: hit row cap ${MAX_ROWS_PER_ENTITY} — stopping pagination`);
       break;
     }
     url = data["@odata.nextLink"] || null;
@@ -384,6 +384,161 @@ async function fetchVendorTransactions(token) {
   }
   console.log(`PAYMENTS_ENTITY_NOT_FOUND: tried ${VENDTRANS_ATTEMPTS.map((a) => a.label).join(", ")} — no VendTrans entity returned usable rows. Ask the AX admin to publish a custom VendTrans entity or check <AX_SERVER>/data/$metadata.`);
   return { label: null, collection: null, rows: [], usable: 0, total: 0, ratio: 0, tried: [], filterUsed: null };
+}
+
+// --- Customer transactions (CustTrans) — مديونية العملاء ---
+// Same pattern as VendTrans, mirrored: CustTrans holds one row per posted AR
+// amount (invoice, receipt/payment, credit note), fields AccountNum,
+// TransDate, TransType, AmountCur, AmountMST, Invoice, Voucher, SettleAmountMST,
+// Closed, DueDate. Invoices and receipts carry opposite signs in AmountMST,
+// so the outstanding balance is a straight signed sum.
+// Verified (Microsoft Learn / Dr Dynamics): CustTransBiEntity is the read-only
+// BI/analytics entity for CustTrans, OData collection "CustTransBiEntities"
+// (https://<env>/data/CustTransBiEntities), 96 fields including AccountNum,
+// AmountCur, AmountMST, TransDate, TransType, Invoice, Voucher, DueDate,
+// SettleAmountMST, Closed, CurrencyCode. There is no standard OData entity
+// named exactly "CustTrans" out-of-the-box — the BI/CDR entities below expose it.
+// TransType is the SAME LedgerTransType enum as VendTrans (stored as a number,
+// sometimes serialised as a string): for CUSTOMERS, invoice = 2 Sales / 8 Cust,
+// receipt (payment from customer) = 15 Payment / 24 Settlement /
+// 19 BillOfExchange, credit = 27 CashDiscount / 35 WriteOff. Community confirms
+// "Posted payment information is stored in CustTrans … filter by
+// TransType = Payment" and "Invoices are also stored in CustTrans".
+// BALANCE RULE — pre-2026 rows are OPENING BALANCES: unlike sales rows (where
+// HIST owns <2026), a customer balance must include every open item, whatever
+// its date. So the fetch below does TWO passes and dedupes: pass 1 with
+// TransDate ge 2026-01-01 (live detail), pass 2 WITHOUT the filter (collects
+// pre-2026 rows for the balance). Pre-2026 rows are counted in
+// pre2026RowsIncluded and included in balances, never excluded from them.
+const CUSTTRANS_ATTEMPTS = [
+  { label: "CustTransBiEntity", collections: ["CustTransBiEntities", "CustTransBiEntity"] },
+  { label: "CustVendTrans", collections: ["CustVendTrans", "CustVendTransEntities"] },
+  { label: "CustTransCDREntity", collections: ["CustTransCDREntities", "CustTransCDREntity"] },
+  { label: "CustTransEntity", collections: ["CustTransEntities", "CustTransEntity"] },
+  { label: "BusinessDocumentCustTransEntity", collections: ["BusinessDocumentCustTransEntities", "BusinessDocumentCustTransEntity"] },
+  { label: "CustomerInvoiceTransactions", collections: ["CustomerInvoiceTransactions", "CustomerInvoiceTransactionsEntities"] },
+  { label: "CustInvoiceJour", collections: ["CustInvoiceJour", "CustInvoiceJours"] },
+];
+const CUSTTRANS_SELECTS = [
+  "AccountNum,TransDate,TransType,AmountCur,AmountMST,Invoice,Voucher,DueDate,SettleAmountCur,SettleAmountMST,Closed,CurrencyCode,PaymMode,PaymReference,Txt", // NOTE: no DataAreaId — not a selectable OData property (live 400 on other entities)
+  "AccountNum,TransDate,TransType,AmountMST,Invoice,Voucher",
+  "AccountNum,TransDate,TransType,AmountCur",
+  null, // full entity, no $select — last resort if a field in the list is missing
+];
+function ctAccount(r) {
+  return r.AccountNum || r.CustomerAccount || r.Account || r.CustAccount || r.CustomerVendorAccount || "";
+}
+function ctDateStr(r) {
+  const v = r.TransDate || r.TransactionDate || r.Date || r.TransDateTime;
+  if (!v) return "";
+  const d = parseDate(v);
+  return d ? d.toISOString().slice(0, 10) : String(v).slice(0, 10);
+}
+function ctAmount(r) {
+  // Same as vtAmount: prefer AmountMST, fall back to AmountCur; keep the sign
+  // AX stored. Number(null) is 0, so null/empty must be excluded explicitly.
+  for (const k of ["AmountMST", "AmountCur", "Amount"]) {
+    const v = r[k];
+    if (v != null && v !== "" && Number.isFinite(Number(v))) return Number(v);
+  }
+  return 0;
+}
+function ctIsCancelled(r) {
+  // CustTrans uses CancelledPayment (not Cancel); accept all spellings.
+  const c = r.CancelledPayment ?? r.Cancel ?? r.Cancelled;
+  return c === 1 || c === "1" || c === true || c === "Yes" || c === "yes";
+}
+function ctKind(r) {
+  // Returns canonical kind: "Payment" (receipt from customer) | "Invoice" |
+  // "Credit" | "Other". Same LedgerTransType enum as VendTrans, with the
+  // customer-side invoice codes: 2 Sales / 8 Cust = invoice (VendTrans used
+  // 14 Vend / 3 Purch for the vendor side).
+  const raw = r.TransType ?? r.TransactionType ?? r.Type ?? r.LedgerTransType;
+  const txt = [r.PaymMode, r.PaymReference, r.Txt].filter(Boolean).join(" ").toLowerCase();
+  if (raw != null && raw !== "") {
+    const s = String(raw).trim();
+    const n = Number(s);
+    if (Number.isFinite(n) && String(n) === s) {
+      if (n === 15 || n === 24 || n === 19) return "Payment";
+      if (n === 2 || n === 8) return "Invoice";
+      if (n === 27 || n === 35) return "Credit";
+      if (n === 36) return (r.Invoice ? "Invoice" : "Other");
+      return "Other";
+    }
+    const low = s.toLowerCase().replace(/^.*['"]/, "").replace(/['"]$/, "");
+    if (/payment|receipt|paym|settle|billofexchange/.test(low)) return "Payment";
+    if (/credit|return|revers|correct|writeoff|cashdiscount/.test(low)) return "Credit";
+    if (/invoice|^sales$|^cust$/.test(low)) return "Invoice";
+    if (/generaljournal|transfer|interest|tax|fee|vend|purch/.test(low)) return "Other";
+  }
+  if (/payment|receipt|paym|settle/.test(txt)) return "Payment";
+  if (r.Invoice) return "Invoice"; // Invoice field is empty on payment rows (same as VendTrans)
+  if (r.PaymMode || r.PaymId) return "Payment";
+  return "Other";
+}
+async function fetchCustomerTransactions(token) {
+  // Two passes, deduped by (account, date, voucher, invoice, amount):
+  // pass 1 with TransDate ge 2026-01-01 (live detail), pass 2 WITHOUT the
+  // filter (collects pre-2026 rows — they are OPENING BALANCES and must be
+  // included in balances, never excluded). Each pass tries the CustTrans
+  // entities in order; the first entity with >=80% usable rows wins the pass.
+  // Returns merged rows from both passes.
+  const CT_FILTER = `TransDate ge ${LIVE_FROM}`;
+  const seen = new Set();
+  const merged = [];
+  let bestLabel = null, bestCollection = null;
+  const triedAll = [];
+  for (const filter of [CT_FILTER, null]) {
+    let best = null;
+    for (const attempt of CUSTTRANS_ATTEMPTS) {
+      for (const collection of attempt.collections) {
+        for (const select of CUSTTRANS_SELECTS) {
+          let rows;
+          try {
+            rows = await fetchAllTry(token, collection, select, filter, "CustTrans");
+          } catch (e) {
+            console.log(`CustTrans try ${collection} select=${select ? "listed" : "none"}${filter ? " filter=" + filter : ""} failed: ${e && e.message ? e.message : e}`);
+            continue;
+          }
+          triedAll.push(collection);
+          if (!rows.length) { console.log(`CustTrans try ${collection}: 0 rows`); continue; }
+          const usable = rows.filter((r) => ctAccount(r) && ctDateStr(r) && (r.AmountMST != null || r.AmountCur != null || r.Amount != null)).length;
+          const ratio = usable / rows.length;
+          console.log(`CustTrans try ${collection} (${attempt.label}): ${rows.length} rows, usable ${usable} (${Math.round(ratio * 100)}%)${filter ? " filter=" + filter : ""}`);
+          const cand = { label: attempt.label, collection, rows, usable, total: rows.length, ratio };
+          if (!best || cand.usable > best.usable) best = cand;
+          if (ratio >= 0.8) break; // a select worked for this collection — do not retry other selects
+        }
+        if (best && best.ratio >= 0.8) break;
+      }
+      if (best && best.ratio >= 0.8) break;
+    }
+    if (best && best.usable > 0) {
+      if (!bestLabel) { bestLabel = best.label; bestCollection = best.collection; }
+      let added = 0;
+      for (const r of best.rows) {
+        const key = [ctAccount(r), ctDateStr(r), r.Voucher || "", r.Invoice || "", ctAmount(r)].join("|");
+        if (seen.has(key)) continue;
+        seen.add(key); merged.push(r); added++;
+      }
+      console.log(`CustTrans pass filter=${filter || "(none)"}: merged ${added} new rows (total ${merged.length}) from ${best.collection}`);
+      if (filter === null) break; // unfiltered pass done — we have everything
+      // else continue to the unfiltered pass to collect pre-2026 opening balances
+    } else {
+      console.log(`CustTrans pass filter=${filter || "(none)"}: no usable rows from ${triedAll.join(", ") || "any entity"}`);
+      if (filter === null) break;
+    }
+  }
+  if (!merged.length) {
+    console.log(`CUSTTRANS_ENTITY_NOT_FOUND: tried ${CUSTTRANS_ATTEMPTS.map((a) => a.label).join(", ")} — no CustTrans entity returned usable rows. Ask the AX admin to publish a custom CustTrans entity or check <AX_SERVER>/data/$metadata. Balances will show "—".`);
+    return { label: null, collection: null, rows: [], usable: 0, total: 0, ratio: 0, tried: triedAll, pre2026RowsIncluded: 0 };
+  }
+  const pre2026RowsIncluded = merged.filter((r) => {
+    const d = parseDate(ctDateStr(r));
+    return d && d.getUTCFullYear() < 2026;
+  }).length;
+  console.log(`CustTrans merged: ${merged.length} rows via ${bestLabel} (${bestCollection}), pre-2026 rows included in balances: ${pre2026RowsIncluded}`);
+  return { label: bestLabel, collection: bestCollection, rows: merged, usable: merged.length, total: merged.length, ratio: 1, tried: triedAll, pre2026RowsIncluded };
 }
 
 function parseDate(v) {
@@ -444,6 +599,94 @@ async function main() {
   const customersCount = customersRows.length;
   console.log(`Customers aggregated: ${customersCount} customersRows (CustomersV3, no date filter — master data)`);
   if (CUSTOMERS_ONLY) console.log(`CUSTOMERS-ONLY RUN: ${PAUSED_ENTITIES.join(", ")} paused (code kept) — other tabs will show no new data until CUSTOMERS_ONLY=false.`);
+
+  // --- مديونية العملاء (customer outstanding balance) — from CustTrans ---
+  // Balance per customer = total invoices − total receipts, from CustTrans
+  // (NOT from sales orders — only posted transactions count). Sign is decided
+  // FROM THE DATA, same as VendTrans: invoices and receipts carry opposite
+  // signs in AmountMST, so signed sums are taken first and magnitudes are
+  // used for the totals (invoices=|invSigned|, receipts=|paySigned|,
+  // balance=invoices−receipts). Credit rows carry the opposite sign to
+  // invoices, so adding their signed amount reduces the invoice total.
+  // Pre-2026 CustTrans rows are OPENING BALANCES and ARE included in the
+  // balance (see fetchCustomerTransactions — two passes, deduped).
+  // customersRows get an 8th element: balance (number) or null when no
+  // CustTrans source worked — the client shows "—", NEVER zero, in that case.
+  const custTrans = await fetchCustomerTransactions(token);
+  const custTransSource = custTrans.label || null;
+  let custTransRows = [];
+  let custTransSigns = null;
+  let totalDebt = null;
+  let debtorsCount = 0;
+  if (custTransSource) {
+    const classified = [];
+    let cancelled = 0, skipped = 0;
+    const kindCount = {};
+    for (const r of custTrans.rows) {
+      if (ctIsCancelled(r)) { cancelled++; continue; }
+      const acct = ctAccount(r);
+      const dstr = ctDateStr(r);
+      if (!acct || !dstr) { skipped++; continue; }
+      const kind = ctKind(r);
+      kindCount[kind] = (kindCount[kind] || 0) + 1;
+      classified.push({ acct, dstr, kind, amtMST: ctAmount(r), amtCur: num(r.AmountCur), invoice: r.Invoice || "", voucher: r.Voucher || "", due: r.DueDate ? String(r.DueDate).slice(0, 10) : "", settled: num(r.SettleAmountMST ?? r.SettleAmountCur), closed: r.Closed ? String(r.Closed).slice(0, 10) : "" });
+    }
+    console.log(`CustTrans classified: ${JSON.stringify(kindCount)} cancelled=${cancelled} skipped(no acct/date)=${skipped} pre2026RowsIncluded=${custTrans.pre2026RowsIncluded}`);
+    const invSignedBy = new Map(); // account -> signed sum (invoice + credit rows)
+    const paySignedBy = new Map(); // account -> signed sum (receipt rows)
+    let invSignedTotal = 0, paySignedTotal = 0;
+    for (const c of classified) {
+      if (c.kind === "Payment") {
+        paySignedBy.set(c.acct, (paySignedBy.get(c.acct) || 0) + c.amtMST);
+        paySignedTotal += c.amtMST;
+      } else if (c.kind === "Invoice" || c.kind === "Credit") {
+        invSignedBy.set(c.acct, (invSignedBy.get(c.acct) || 0) + c.amtMST);
+        invSignedTotal += c.amtMST;
+      }
+      // "Other" rows are kept in the detail table but do not enter totals.
+    }
+    const invSign = invSignedTotal === 0 ? 1 : Math.sign(invSignedTotal);
+    const paySign = paySignedTotal === 0 ? 1 : Math.sign(paySignedTotal);
+    custTransSigns = { inv: invSign, pay: paySign };
+    console.log(`CustTrans sign decision: invSigned=${Math.round(invSignedTotal * 100) / 100} (sign ${invSign}) paySigned=${Math.round(paySignedTotal * 100) / 100} (sign ${paySign}) — totals use magnitudes, balance = invoices − receipts`);
+    // Customer index map (account -> row in customersRows). Transactions for
+    // accounts missing from the master list get a placeholder row so their
+    // balance is never lost.
+    const custIdxByAccount = new Map();
+    customersRows.forEach((row, i) => custIdxByAccount.set(String(row[0]), i));
+    let unknownAccounts = 0;
+    const balanceByAccount = new Map();
+    for (const acct of new Set([...invSignedBy.keys(), ...paySignedBy.keys()])) {
+      const invoices = Math.abs(invSignedBy.get(acct) || 0);
+      const receipts = Math.abs(paySignedBy.get(acct) || 0);
+      balanceByAccount.set(acct, Math.round((invoices - receipts) * 100) / 100);
+    }
+    for (const [acct, balance] of balanceByAccount) {
+      if (!custIdxByAccount.has(acct)) {
+        unknownAccounts++;
+        custIdxByAccount.set(acct, customersRows.length);
+        customersRows.push([acct, acct, "—", "—", "—", "—", "—", balance]);
+      } else {
+        customersRows[custIdxByAccount.get(acct)][7] = balance;
+      }
+    }
+    // Customers with no CustTrans rows owe nothing: balance 0 (real zero,
+    // not "unknown" — the source worked).
+    for (const row of customersRows) if (row[7] == null) row[7] = 0;
+    custTransRows = classified
+      .map((c) => [custIdxByAccount.get(c.acct), c.dstr, c.kind, c.invoice, c.voucher, Math.round(c.amtMST * 100) / 100, Math.round(c.amtCur * 100) / 100, c.due, Math.round(c.settled * 100) / 100, c.closed])
+      .sort((a, b) => (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : a[0] - b[0]));
+    totalDebt = customersRows.reduce((a, r) => a + Math.max(0, num(r[7])), 0);
+    totalDebt = Math.round(totalDebt * 100) / 100;
+    debtorsCount = customersRows.filter((r) => num(r[7]) > 0).length;
+    console.log(`CustTrans aggregates: custTransRows=${custTransRows.length} totalDebt=${totalDebt} debtors=${debtorsCount} unknownAccountsAdded=${unknownAccounts} customersCount=${customersRows.length}`);
+  } else {
+    // No CustTrans source: balances stay null — client shows "—", never 0.
+    // Master data still publishes (partial, not exit 1).
+    failedEntities.push("CustTrans");
+    for (const row of customersRows) row[7] = null;
+    console.log("CustTrans unavailable: balances null (shown as —), customers master data still publishing.");
+  }
 
   // ROOT CAUSES (live evidence, runs #1-#2, + Microsoft Learn):
   // - Run #2: VendorName 400s on VendorV2 ("Could not find a property named
@@ -830,7 +1073,7 @@ async function main() {
   // back to purchase lines with payments null) — record it, don't throw.
   if (!CUSTOMERS_ONLY && !paymentsSource) failedEntities.push("VendTrans");
   const partial = failedEntities.length > 0;
-  const totalRows = customersRows.length + salesRows.length + purchaseRows.length + inventoryRows.length + vendTransRows.length;
+  const totalRows = customersRows.length + salesRows.length + purchaseRows.length + inventoryRows.length + vendTransRows.length + custTransRows.length;
   if (totalRows === 0) {
     // NOTHING returned usable data from any entity — publishing an empty
     // snapshot would wipe the dashboard, so fail loudly instead. The log
@@ -859,9 +1102,14 @@ async function main() {
     vendTransRows,
     vendTransSigns,
     customersRows,
-    customersCount,
+    customersCount: customersRows.length,
     customersOnly: CUSTOMERS_ONLY,
     pausedEntities: CUSTOMERS_ONLY ? PAUSED_ENTITIES : [],
+    custTransRows,
+    custTransSource,
+    custTransSigns,
+    totalDebt,
+    debtorsCount,
   };
   console.log(`Aggregated: customersRows=${customersRows.length} salesRows=${salesRows.length} purchaseRows=${purchaseRows.length} inventoryRows=${inventoryRows.length} vendors=${vendorList.length}`);
   console.log(`Merge: salesYearsRows(AX >=2026)=${salesYearsRows.length} pre-2026 AX sales rows excluded (HIST owns <2026)=${pre2026Sales}; supplierRows=${supplierRows.length} supplierMonthlyRows=${supplierMonthlyRows.length} vendTransRows=${vendTransRows.length} paymentsSource=${paymentsSource || "NONE"} pre-2026 AX purchase rows excluded (fallback only)=${pre2026Purchase}`);
