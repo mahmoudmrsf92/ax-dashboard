@@ -1,0 +1,349 @@
+<!doctype html>
+<html lang="ar">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>مبيعات ومشتريات ومخزون AX</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&family=Readex+Pro:wght@500;600;700&display=swap">
+<style>
+:root{
+  --bg:#f2f5f7; --surface:#fff; --band:#e7eef2; --line:#d3dde3; --ink:#122430; --muted:#566b79;
+  --accent:#0e6e6a; --accent-ink:#fff; --soft:#dcefed; --bad:#b3342b; --warn:#8a5a00; --warn-bg:#fbefd3;
+  --f-head:"Readex Pro","IBM Plex Sans Arabic",Tahoma,sans-serif; --f-body:"IBM Plex Sans Arabic",Tahoma,sans-serif;
+}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
+  --bg:#0c151b; --surface:#131f27; --band:#1a2a34; --line:#2a3d49; --ink:#e4eef3; --muted:#93a8b5;
+  --accent:#55c2ba; --accent-ink:#06201f; --soft:#143735; --bad:#f08a80; --warn:#eab65a; --warn-bg:#352a11; color-scheme:dark}}
+:root[data-theme="dark"]{
+  --bg:#0c151b; --surface:#131f27; --band:#1a2a34; --line:#2a3d49; --ink:#e4eef3; --muted:#93a8b5;
+  --accent:#55c2ba; --accent-ink:#06201f; --soft:#143735; --bad:#f08a80; --warn:#eab65a; --warn-bg:#352a11; color-scheme:dark}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{background:var(--bg);color:var(--ink);font-family:var(--f-body);direction:rtl;line-height:1.55;margin:0}
+.wrap{max-width:1360px;margin:0 auto;padding-block:16px 48px;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px));display:grid;gap:14px;grid-template-columns:minmax(0,1fr)}
+h1,h2{font-family:var(--f-head);margin:0;text-wrap:balance} h1{font-size:1.4rem} h2{font-size:1.1rem}
+button,select,input{font:inherit;color:var(--ink);background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:7px 12px}
+button{cursor:pointer} button:hover{border-color:var(--accent)}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.pri{background:var(--accent);color:var(--accent-ink);border-color:var(--accent);font-weight:600}
+.xbtn{background:var(--soft);color:var(--accent);border-color:var(--accent);font-weight:600}
+#gate{max-width:360px;margin:12vh auto;display:grid;gap:12px;text-align:center}
+#gate form{display:grid;gap:10px;background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:18px}
+#gerr{color:var(--bad);min-height:1.4em;margin:0}
+header{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;justify-content:space-between}
+.status{display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:.85rem;color:var(--muted)}
+.pill{border-radius:99px;padding:2px 10px;font-weight:600;background:var(--soft);color:var(--accent)}
+.pill.old{background:var(--warn-bg);color:var(--warn)}
+nav{display:flex;flex-wrap:wrap;gap:6px;border-bottom:2px solid var(--accent);padding-bottom:8px}
+nav button[aria-selected="true"]{background:var(--accent);color:var(--accent-ink);border-color:var(--accent);font-weight:600}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px}
+.card{background:var(--surface);border:1px solid var(--line);border-top:3px solid var(--accent);border-radius:10px;padding:12px 14px;display:grid;gap:2px}
+.card h2{display:flex;justify-content:space-between;gap:8px;align-items:baseline}
+.card h2 small{font-family:var(--f-body);font-size:.75rem;font-weight:400;color:var(--muted)}
+.card dl{display:grid;grid-template-columns:auto 1fr;gap:2px 10px;margin:6px 0 0}
+.card dt{color:var(--muted)} .card dd{margin:0;text-align:left;font-weight:700;font-variant-numeric:tabular-nums}
+.tools{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.tools label{display:flex;gap:6px;align-items:center;color:var(--muted)}
+.tools select,.tools input{max-width:min(340px,100%)}
+.tbl{overflow:auto;max-height:72vh;background:var(--surface);border:1px solid var(--line);border-radius:10px}
+table{border-collapse:separate;border-spacing:0;width:100%;font-size:.88rem;font-variant-numeric:tabular-nums}
+th,td{padding:6px 10px;border-bottom:1px solid var(--line);white-space:nowrap;text-align:left}
+th{background:var(--band);font-weight:600;position:sticky;top:0;z-index:2;text-align:center}
+thead tr:nth-child(2) th{top:34px;font-weight:500;color:var(--muted);font-size:.8rem}
+thead tr:first-child th{height:34px}
+th:first-child,td:first-child{position:sticky;right:0;text-align:right;background:var(--surface);z-index:1;border-left:1px solid var(--line);white-space:normal;min-width:130px;max-width:260px}
+th:first-child{background:var(--band);z-index:3}
+td.ys,th.ys{border-right:2px solid var(--line)}
+tfoot td{position:sticky;bottom:0;background:var(--soft);font-weight:700;z-index:1}
+tfoot td:first-child{background:var(--soft);z-index:2}
+tbody tr:hover td{background:var(--soft)}
+.neg{color:var(--bad)} .na{color:var(--muted)}
+.note{margin:0;color:var(--muted);font-size:.82rem}
+.empty{background:var(--warn-bg);color:var(--warn);border:1px solid var(--line);border-radius:10px;padding:14px}
+</style>
+</head>
+<body>
+<div id="gate">
+  <h1>مبيعات ومشتريات ومخزون AX</h1>
+  <form id="gform">
+    <label for="pw">الباسوورد</label>
+    <input id="pw" type="password" autocomplete="current-password" required>
+    <button class="pri" type="submit">دخول</button>
+    <p id="gerr" role="alert"></p>
+  </form>
+  <p class="note">البيانات من AX مباشرة (OData) ومشفرة — لا تظهر إلا بالباسوورد.</p>
+</div>
+
+<div class="wrap" id="app" hidden>
+  <header>
+    <h1>مبيعات ومشتريات ومخزون AX</h1>
+    <div class="status"><span class="pill" id="livepill"></span><span id="livetxt"></span><button type="button" id="refresh">حدّث دلوقتي</button></div>
+  </header>
+  <nav role="tablist" id="tabs">
+    <button type="button" role="tab" data-t="home" aria-selected="true">الرئيسية</button>
+    <button type="button" role="tab" data-t="sales">المبيعات والربحية</button>
+    <button type="button" role="tab" data-t="purchases">المشتريات</button>
+    <button type="button" role="tab" data-t="inventory">المخزون</button>
+    <button type="button" role="tab" data-t="monthly">مقارنة بالشهور</button>
+  </nav>
+  <div class="tools" id="tools"></div>
+  <div id="view" style="display:grid;gap:14px;grid-template-columns:minmax(0,1fr)"></div>
+  <p class="note" id="foot"></p>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/xlsx-js-style@1.2.0/dist/xlsx.bundle.js"></script>
+<script>
+/* AX dashboard — same encryption as sales-dashboard:
+   snap.json {s: salt b64, n: 310000, i: iv b64, c: ciphertext b64}
+   PBKDF2(password, salt, 310000, SHA-256) -> AES-GCM-256, gzip plaintext JSON.
+   Payload: {generatedAt, source:"AX OData", vendors:[[id,name]], families:[..],
+   materials:[..], salesRows:[[y,m,v,f,mat,s,p]], purchaseRows:[[y,m,v,f,mat,amount,qty]],
+   inventoryRows:[[item,f,mat,warehouse,qtyOnHand,unitCost,value]]}
+   Profit p may be null when AX has no cost for that line (shown as —). */
+let password = "";
+let DATA = null;      // decrypted payload or null
+let STATUS = null;    // updater-status.json
+let RAW_SNAP = null;  // last fetched snap text, to detect change
+let tab = "home";
+let query = "";
+let shownTable = null;
+
+const $ = s => document.querySelector(s);
+const nf = new Intl.NumberFormat("en-US", {maximumFractionDigits: 0});
+const fmt = v => v == null ? "—" : nf.format(v);
+const pct = v => v == null ? "—" : (v * 100).toFixed(1) + "%";
+const bytes = b64 => Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+const keys = new Map();
+async function keyFor(box) {
+  const id = box.s + box.n;
+  if (!keys.has(id)) {
+    const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveKey"]);
+    keys.set(id, await crypto.subtle.deriveKey({name: "PBKDF2", salt: bytes(box.s), iterations: box.n, hash: "SHA-256"}, base, {name: "AES-GCM", length: 256}, false, ["decrypt"]));
+  }
+  return keys.get(id);
+}
+async function openBox(box) {
+  const pt = await crypto.subtle.decrypt({name: "AES-GCM", iv: bytes(box.i)}, await keyFor(box), bytes(box.c));
+  const stream = new Blob([pt]).stream().pipeThrough(new DecompressionStream("gzip"));
+  return JSON.parse(await new Response(stream).text());
+}
+function el(tag, props, ...kids) {
+  const e = Object.assign(document.createElement(tag), props || {});
+  e.append(...kids.filter(k => k !== null && k !== undefined));
+  return e;
+}
+function numCell(v) { const td = el("td", {}, fmt(v)); if (v != null && v < 0) td.classList.add("neg"); if (v == null) td.classList.add("na"); return td; }
+function pctCell(s, p) { const td = el("td", {}, (s && p != null && s !== 0) ? pct(p / s) : "—"); if (p != null && s && p / s < 0) td.classList.add("neg"); return td; }
+
+/* ---------- data helpers ---------- */
+function vendorName(i) { return (DATA.vendors && DATA.vendors[i]) ? (DATA.vendors[i][1] || DATA.vendors[i][0]) : "—"; }
+function famName(i) { return (DATA.families && DATA.families[i]) || "—"; }
+function matName(i) { return (DATA.materials && DATA.materials[i]) || "—"; }
+function yearsOf(rows) { return [...new Set(rows.map(r => r[0]))].sort((a, b) => a - b); }
+function pivot(rows, keyOf, valOf) {
+  const out = new Map();
+  for (const r of rows) {
+    const k = keyOf(r);
+    if (!out.has(k)) out.set(k, {});
+    const c = out.get(k);
+    const y = r[0];
+    if (!c[y]) c[y] = {s: 0, p: null, q: 0, n: 0};
+    const v = valOf(r);
+    c[y].s += v.s || 0;
+    if (v.p != null) c[y].p = (c[y].p || 0) + v.p;
+    c[y].q += v.q || 0; c[y].n += 1;
+  }
+  return out;
+}
+function totals(rows, valOf) {
+  let s = 0, p = null, q = 0;
+  for (const r of rows) { const v = valOf(r); s += v.s || 0; if (v.p != null) p = (p || 0) + v.p; q += v.q || 0; }
+  return {s, p, q};
+}
+function ledger(firstTitle, head2, rows, foot, cols) {
+  /* cols: array of cell-builders per row; head2: second header row labels */
+  const table = el("table");
+  const thead = el("thead");
+  const tr1 = el("tr"); tr1.append(el("th", {}, firstTitle));
+  cols.forEach(c => { const th = el("th", {colSpan: c.span || 1}, c.title); if (c.sep) th.classList.add("ys"); tr1.append(th); });
+  const tr2 = el("tr"); tr2.append(el("th", {}, ""));
+  cols.forEach(c => (c.sub || []).forEach((s, i) => { const th = el("th", {}, s); if (i === 0 && c.sep) th.classList.add("ys"); tr2.append(th); }));
+  thead.append(tr1, tr2); table.append(thead);
+  const tbody = el("tbody");
+  for (const r of rows) { const tr = el("tr"); tr.append(el("td", {}, r[0])); r[1].forEach(td => tr.append(td)); tbody.append(tr); }
+  table.append(tbody);
+  if (foot) { const tf = el("tfoot"); const tr = el("tr"); tr.append(el("td", {}, "الإجمالي")); foot.forEach(td => tr.append(td)); tf.append(tr); table.append(tf); }
+  shownTable = {firstTitle, rows, foot};
+  return el("div", {className: "tbl"}, table);
+}
+function qFilter(name) { return !query || String(name).toLowerCase().includes(query.toLowerCase()); }
+
+/* ---------- views ---------- */
+function viewHome() {
+  const view = $("#view"); view.innerHTML = "";
+  if (!DATA) { view.append(el("div", {className: "empty"}, "لم تصل بيانات AX بعد — شغّل التحديث التلقائي مرة واحدة من GitHub Actions")); return; }
+  const S = totals(DATA.salesRows || [], r => ({s: r[5], p: r[6]}));
+  const P = totals(DATA.purchaseRows || [], r => ({s: r[5], q: r[6]}));
+  const inv = (DATA.inventoryRows || []).reduce((a, r) => a + (r[6] || 0), 0);
+  const invQty = (DATA.inventoryRows || []).reduce((a, r) => a + (r[4] || 0), 0);
+  const profitPct = S.s ? S.p / S.s : null;
+  const cards = [
+    ["إجمالي المبيعات", S.s, ""], ["إجمالي الربح", S.p, ""], ["نسبة الربح", profitPct == null ? "—" : pct(profitPct), ""],
+    ["إجمالي المشتريات", P.s, ""], ["قيمة المخزون", inv, ""], ["كمية المخزون", invQty, ""],
+    ["عدد الموردين", (DATA.vendors || []).length, ""], ["عدد الأصناف", (DATA.inventoryRows || []).length, "صنف في المخزون"],
+  ];
+  const grid = el("div", {className: "cards"});
+  for (const [t, v, small] of cards) {
+    const card = el("div", {className: "card"});
+    card.append(el("h2", {}, t, small ? el("small", {}, small) : null));
+    card.append(el("dl", {}, el("dt", {}, "القيمة"), el("dd", {}, typeof v === "string" ? v : fmt(v))));
+    grid.append(card);
+  }
+  view.append(grid);
+  view.append(el("p", {className: "note"},
+    "المصدر: AX OData · آخر تحديث للملف (تاريخ بيانات AX): " + (DATA.generatedAt || "—") +
+    " · آخر تحديث فعلي: " + (STATUS ? (STATUS.checkedAtCairo || STATUS.checkedAt || "—") : "—")));
+}
+function viewSales() {
+  const view = $("#view"); view.innerHTML = "";
+  if (!DATA) { view.append(el("div", {className: "empty"}, "لم تصل بيانات AX بعد — شغّل التحديث التلقائي مرة واحدة من GitHub Actions")); return; }
+  const rows = (DATA.salesRows || []).filter(r => qFilter(vendorName(r[2])));
+  const years = yearsOf(rows.length ? rows : (DATA.salesRows || []));
+  const piv = pivot(rows, r => vendorName(r[2]), r => ({s: r[5], p: r[6]}));
+  const cols = years.map((y, i) => ({title: String(y), span: 3, sep: i > 0, sub: ["مبيعات", "ربح", "نسبة الربح"]}));
+  const body = [...piv.entries()].sort((a, b) => String(a[0]).localeCompare(String(b[0]), "ar")).map(([k, by]) => {
+    const cells = [];
+    years.forEach((y, i) => { const c = by[y] || {s: null, p: null}; cells.push(numCell(c.s), numCell(c.p), pctCell(c.s, c.p)); });
+    return [k, cells];
+  });
+  const T = totals(rows, r => ({s: r[5], p: r[6]}));
+  const foot = []; years.forEach(() => { foot.push(numCell(T.s), numCell(T.p), pctCell(T.s, T.p)); });
+  view.append(ledger("المورد", null, body, foot, cols));
+}
+function viewPurchases() {
+  const view = $("#view"); view.innerHTML = "";
+  if (!DATA) { view.append(el("div", {className: "empty"}, "لم تصل بيانات AX بعد — شغّل التحديث التلقائي مرة واحدة من GitHub Actions")); return; }
+  const rows = (DATA.purchaseRows || []).filter(r => qFilter(vendorName(r[2])));
+  const years = yearsOf(rows.length ? rows : (DATA.purchaseRows || []));
+  const piv = pivot(rows, r => vendorName(r[2]), r => ({s: r[5], q: r[6]}));
+  const cols = years.map((y, i) => ({title: String(y), span: 2, sep: i > 0, sub: ["مشتريات", "كمية"]}));
+  const body = [...piv.entries()].sort((a, b) => String(a[0]).localeCompare(String(b[0]), "ar")).map(([k, by]) => {
+    const cells = [];
+    years.forEach(y => { const c = by[y] || {s: null, q: null}; cells.push(numCell(c.s), numCell(c.q)); });
+    return [k, cells];
+  });
+  const T = totals(rows, r => ({s: r[5], q: r[6]}));
+  const foot = []; years.forEach(() => { foot.push(numCell(T.s), numCell(T.q)); });
+  view.append(ledger("المورد", null, body, foot, cols));
+}
+function viewInventory() {
+  const view = $("#view"); view.innerHTML = "";
+  if (!DATA) { view.append(el("div", {className: "empty"}, "لم تصل بيانات AX بعد — شغّل التحديث التلقائي مرة واحدة من GitHub Actions")); return; }
+  const rows = (DATA.inventoryRows || []).filter(r => qFilter(r[0] + " " + famName(r[1]) + " " + (r[3] || "")));
+  const cols = [{title: "المخزون", span: 5, sub: ["الصنف / العائلة", "المخزن", "الكمية", "تكلفة الوحدة", "قيمة المخزون"]}];
+  // ledger expects paired year columns; build a simple table instead
+  const table = el("table");
+  table.append(el("thead", {}, el("tr", {}, el("th", {}, "الصنف"), el("th", {}, "العائلة"), el("th", {}, "الخامة"), el("th", {}, "المخزن"), el("th", {}, "الكمية"), el("th", {}, "تكلفة الوحدة"), el("th", {}, "قيمة المخزون"))));
+  const tbody = el("tbody");
+  let totQty = 0, totVal = 0;
+  for (const r of rows) { totQty += r[4] || 0; totVal += r[6] || 0;
+    tbody.append(el("tr", {}, el("td", {}, r[0]), el("td", {}, famName(r[1])), el("td", {}, matName(r[2])), el("td", {}, r[3] || "—"), numCell(r[4]), numCell(r[5]), numCell(r[6]))); }
+  table.append(tbody);
+  table.append(el("tfoot", {}, el("tr", {}, el("td", {}, "الإجمالي"), el("td", {}, ""), el("td", {}, ""), el("td", {}, ""), numCell(totQty), el("td", {}, ""), numCell(totVal))));
+  shownTable = {firstTitle: "المخزون", rows: rows.map(r => [r[0], []]), foot: null};
+  view.append(el("div", {className: "tbl"}, table));
+}
+function viewMonthly() {
+  const view = $("#view"); view.innerHTML = "";
+  if (!DATA) { view.append(el("div", {className: "empty"}, "لم تصل بيانات AX بعد — شغّل التحديث التلقائي مرة واحدة من GitHub Actions")); return; }
+  const years = yearsOf(DATA.salesRows || []);
+  const y = years.length ? years[years.length - 1] : new Date().getFullYear();
+  const months = ["يناير","فبراير","مارس","أبريل","مايو","يونيو","يوليو","أغسطس","سبتمبر","أكتوبر","نوفمبر","ديسمبر"];
+  const agg = m => {
+    const s = (DATA.salesRows || []).filter(r => r[0] === y && r[1] === m).reduce((a, r) => ({s: a.s + (r[5] || 0), p: (a.p || 0) + (r[6] || 0)}), {s: 0, p: 0});
+    const pu = (DATA.purchaseRows || []).filter(r => r[0] === y && r[1] === m).reduce((a, r) => a + (r[5] || 0), 0);
+    return {s: s.s, p: s.p, pu};
+  };
+  const table = el("table");
+  table.append(el("thead", {}, el("tr", {}, el("th", {}, "الشهر — " + y), el("th", {}, "المبيعات"), el("th", {}, "المشتريات"), el("th", {}, "الربح"), el("th", {}, "نسبة الربح"))));
+  const tbody = el("tbody"); let ts = 0, tp = 0, tpu = 0;
+  months.forEach((name, i) => { const a = agg(i + 1); ts += a.s; tp += a.p; tpu += a.pu;
+    tbody.append(el("tr", {}, el("td", {}, name), numCell(a.s), numCell(a.pu), numCell(a.p), pctCell(a.s, a.p))); });
+  table.append(tbody);
+  table.append(el("tfoot", {}, el("tr", {}, el("td", {}, "الإجمالي — " + y), numCell(ts), numCell(tpu), numCell(tp), pctCell(ts, tp))));
+  view.append(el("div", {className: "tbl"}, table));
+}
+function render() {
+  document.querySelectorAll("#tabs button").forEach(b => b.setAttribute("aria-selected", String(b.dataset.t === tab)));
+  const tools = $("#tools"); tools.innerHTML = "";
+  if (tab !== "home") {
+    const inp = el("input", {type: "search", placeholder: "بحث…", value: query});
+    inp.addEventListener("input", () => { query = inp.value; render(); });
+    tools.append(el("label", {}, "بحث ", inp));
+  }
+  const exp = el("button", {type: "button", className: "xbtn", onclick: exportXlsx}, "تصدير إكسيل");
+  tools.append(exp);
+  if (tab === "home") viewHome();
+  else if (tab === "sales") viewSales();
+  else if (tab === "purchases") viewPurchases();
+  else if (tab === "inventory") viewInventory();
+  else viewMonthly();
+  $("#foot").textContent = DATA
+    ? "المصدر: AX OData · آخر تحديث للملف: " + (DATA.generatedAt || "—") + " · آخر تحديث فعلي: " + (STATUS ? (STATUS.checkedAtCairo || STATUS.checkedAt || "—") : "—")
+    : "لم تصل بيانات AX بعد — شغّل التحديث التلقائي مرة واحدة من GitHub Actions";
+  const pill = $("#livepill");
+  if (DATA) { pill.textContent = "مباشر من AX"; pill.classList.remove("old"); $("#livetxt").textContent = "آخر تحديث للملف: " + (DATA.generatedAt || "—"); }
+  else { pill.textContent = "لا توجد بيانات بعد"; pill.classList.add("old"); $("#livetxt").textContent = "شغّل التحديث من GitHub Actions"; }
+}
+function exportXlsx() {
+  if (!window.XLSX) { alert("مكتبة الإكسيل لم تُحمّل بعد"); return; }
+  const tbl = document.querySelector("#view table");
+  if (!tbl) { alert("لا يوجد جدول للتصدير"); return; }
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.table_to_sheet(tbl), tab);
+  XLSX.writeFile(wb, "ax-dashboard-" + tab + ".xlsx");
+}
+async function loadSnap(showErr) {
+  try {
+    const res = await fetch("snap.json?ts=" + Date.now(), {cache: "no-store"});
+    if (!res.ok) throw new Error("snap.json غير موجود");
+    const text = await res.text();
+    if (text === RAW_SNAP) return;
+    RAW_SNAP = text;
+    const box = JSON.parse(text);
+    if (box.placeholder) { DATA = null; render(); return; }
+    if (!box.s || !box.i || !box.c || box.n !== 310000) throw new Error("صيغة snap.json غير متوقعة");
+    DATA = await openBox(box);
+    render();
+  } catch (e) {
+    if (showErr) $("#gerr").textContent = "تعذّر فتح البيانات: " + (e && e.message ? e.message : e);
+  }
+}
+async function loadStatus() {
+  try { const r = await fetch("updater-status.json?ts=" + Date.now(), {cache: "no-store"}); if (r.ok) STATUS = await r.json(); } catch (e) { /* optional */ }
+}
+document.querySelectorAll("#tabs button").forEach(b => b.addEventListener("click", () => { tab = b.dataset.t; render(); }));
+$("#refresh").addEventListener("click", () => loadSnap(true));
+$("#gform").addEventListener("submit", async ev => {
+  ev.preventDefault();
+  password = $("#pw").value;
+  $("#gerr").textContent = "";
+  await loadStatus();
+  // Try decrypting snap.json; placeholder counts as "no data yet", not a wrong password.
+  try {
+    const res = await fetch("snap.json?ts=" + Date.now(), {cache: "no-store"});
+    if (!res.ok) throw new Error("snap.json غير موجود");
+    const box = JSON.parse(await res.text());
+    RAW_SNAP = JSON.stringify(box);
+    if (box.placeholder) { DATA = null; }
+    else { DATA = await openBox(box); }
+    $("#gate").hidden = true; $("#app").hidden = false; render();
+  } catch (e) {
+    $("#gerr").textContent = "الباسوورد غلط أو البيانات مش جاهزة بعد — جرّب تاني";
+  }
+});
+document.addEventListener("visibilitychange", () => { if (!document.hidden && password) loadSnap(false); });
+setInterval(() => { if (password) { loadSnap(false); loadStatus(); } }, 60000);
+</script>
+</body>
+</html>
