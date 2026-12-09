@@ -93,8 +93,14 @@ tbody tr:hover td{background:var(--soft)}
    snap.json {s: salt b64, n: 310000, i: iv b64, c: ciphertext b64}
    PBKDF2(password, salt, 310000, SHA-256) -> AES-GCM-256, gzip plaintext JSON.
    Payload: {generatedAt, source:"AX OData", customersRows:[[account,name,group,
-   paymentTerms,currency,status,contact]], customersCount, customersOnly:true}
+   paymentTerms,currency,status,contact,balance]], customersCount,
+   customersOnly:true, custTransRows:[[custIdx,transDate,kind,invoice,voucher,
+   amountMST,amountCur,dueDate,settled,closed]], custTransSource, totalDebt,
+   debtorsCount}
    Customers come from AX OData CustomersV3 (master data, no date filter).
+   مديونية كل عميل = فواتير − تحصيلات، من CustTrans (CustTransBiEntity أولاً):
+   فواتير − تحصيلات، بالعملة المحاسبية، والرصيد null يعني "—" لو مصدر CustTrans
+   مش متاح. صفوف ما قبل 2026 في CustTrans أرصدة افتتاحية وتدخل في المديونية.
    باقي التبويبات (الرئيسية/المبيعات/المشتريات/المخزون/الشهور/الموردين/مبيعات
    السنين) اتشالت من الصفحة بأمر محمود 2026-12-09 — الكود بتاعها موجود في
    تاريخ git للريبو (الكوميتات اللي قبل الحذف) ويرجع منها لو احتاجه. */
@@ -104,7 +110,7 @@ let STATUS = null;    // updater-status.json
 let RAW_SNAP = null;  // last fetched snap text, to detect change
 let tab = "customers";
 let query = "";
-let customersSort = "name"; // name | account in تبويب العملاء
+let customersSort = "name"; // name | account | balance في تبويب العملاء
 let shownTable = null;
 
 const $ = s => document.querySelector(s);
@@ -134,16 +140,23 @@ function el(tag, props, ...kids) {
 function viewCustomers() {
   const view = $("#view"); view.innerHTML = "";
   if (!DATA) { view.append(el("div", {className: "empty"}, "لم تصل بيانات AX بعد — شغّل التحديث التلقائي مرة واحدة من GitHub Actions")); return; }
-  const all = (DATA.customersRows || []).map(r => ({a: r[0], n: r[1], g: r[2], t: r[3], c: r[4], s: r[5], contact: r[6] || "—"}));
+  const all = (DATA.customersRows || []).map(r => ({a: r[0], n: r[1], g: r[2], t: r[3], c: r[4], s: r[5], contact: r[6] || "—", bal: r[7] == null ? null : Number(r[7])}));
   const q = query.trim().toLowerCase();
   let rows = all.filter(r => !q || (String(r.a) + " " + String(r.n)).toLowerCase().includes(q));
   rows = rows.slice().sort((x, y) => customersSort === "account"
     ? String(x.a).localeCompare(String(y.a), "en")
+    : customersSort === "balance"
+    ? (y.bal == null ? -Infinity : y.bal) - (x.bal == null ? -Infinity : x.bal)
     : String(x.n).localeCompare(String(y.n), "ar"));
   const groups = new Set(all.map(r => r.g).filter(g => g && g !== "—")).size;
   const currencies = new Set(all.map(r => r.c).filter(c => c && c !== "—")).size;
+  const totalDebt = all.reduce((a, r) => a + Math.max(0, r.bal || 0), 0);
+  const debtors = all.filter(r => (r.bal || 0) > 0).length;
+  const anyBalance = all.some(r => r.bal != null);
   const cards = [
     ["عدد العملاء", rows.length, q ? "من إجمالي " + all.length : "كل العملاء من AX"],
+    ["إجمالي مديونية العملاء", anyBalance ? totalDebt : null, "فواتير − تحصيلات"],
+    ["عدد العملاء المدينين", anyBalance ? debtors : null, "رصيد أكبر من صفر"],
     ["مجموعات العملاء", groups, ""],
     ["العملات", currencies, ""],
   ];
@@ -157,21 +170,25 @@ function viewCustomers() {
   view.append(grid);
   view.append(el("p", {className: "note"},
     "المصدر: AX OData · CustomersV3 (كل العملاء، بيانات أساسية من غير فلتر تاريخ — رقم العميل CustomerAccount، والاسم OrganizationName)."
+    + " المديونية من CustTrans" + (DATA.custTransSource ? " عبر " + DATA.custTransSource : "") + " (فواتير − تحصيلات، بالعملة المحاسبية؛ صفوف ما قبل 2026 أرصدة افتتاحية وتدخل في المديونية، و«—» يعني مصدر CustTrans مش متاح)."
     + " الداشبورد ده عملاء بس حالياً — باقي التبويبات اتشالت."));
   const table = el("table");
   table.append(el("thead", {}, el("tr", {},
     el("th", {}, "رقم العميل"), el("th", {}, "اسم العميل"), el("th", {}, "مجموعة العميل"),
-    el("th", {}, "شروط الدفع"), el("th", {}, "العملة"), el("th", {}, "الحالة"),
+    el("th", {}, "شروط الدفع"), el("th", {}, "العملة"), el("th", {}, "المديونية"),
+    el("th", {}, "الحالة"),
     el("th", {}, "العنوان / التليفون"))));
   const tbody = el("tbody");
   for (const r of rows) {
+    const balTd = el("td", {}, fmt(r.bal));
+    if (r.bal != null && r.bal < 0) balTd.classList.add("neg"); // رصيد سالب = العميل دافع زيادة (رصيد دائن له)
     tbody.append(el("tr", {},
       el("td", {}, String(r.a)), el("td", {}, String(r.n)), el("td", {}, String(r.g)),
-      el("td", {}, String(r.t)), el("td", {}, String(r.c)), el("td", {}, String(r.s)),
+      el("td", {}, String(r.t)), el("td", {}, String(r.c)), balTd, el("td", {}, String(r.s)),
       el("td", {}, String(r.contact))));
   }
   table.append(tbody);
-  table.append(el("tfoot", {}, el("tr", {}, el("td", {}, "الإجمالي — " + rows.length + " عميل"), el("td", {}, ""), el("td", {}, ""), el("td", {}, ""), el("td", {}, ""), el("td", {}, ""), el("td", {}, ""))));
+  table.append(el("tfoot", {}, el("tr", {}, el("td", {}, "الإجمالي — " + rows.length + " عميل"), el("td", {}, ""), el("td", {}, ""), el("td", {}, ""), el("td", {}, ""), el("td", {}, anyBalance ? fmt(rows.reduce((a, r) => a + Math.max(0, r.bal || 0), 0)) : "—"), el("td", {}, ""), el("td", {}, ""))));
   shownTable = {firstTitle: "العملاء", rows: rows.map(r => [r.a + " — " + r.n, []]), foot: null};
   view.append(el("div", {className: "tbl"}, table));
 }
@@ -185,6 +202,7 @@ function render() {
   const ssel = el("select", {});
   ssel.append(el("option", {value: "name", selected: customersSort === "name"}, "الترتيب: بالاسم"));
   ssel.append(el("option", {value: "account", selected: customersSort === "account"}, "الترتيب: برقم العميل"));
+  ssel.append(el("option", {value: "balance", selected: customersSort === "balance"}, "الترتيب: الأعلى مديونية"));
   ssel.addEventListener("change", () => { customersSort = ssel.value; render(); });
   tools.append(el("label", {}, "الترتيب ", ssel));
   const exp = el("button", {type: "button", className: "xbtn", onclick: exportXlsx}, "تصدير إكسيل");
